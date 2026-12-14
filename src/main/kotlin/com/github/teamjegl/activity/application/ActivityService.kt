@@ -2,15 +2,16 @@ package com.github.teamjegl.activity.application
 
 import com.github.teamjegl.activity.domain.CorrectViewing
 import com.github.teamjegl.activity.domain.Correction
-import com.github.teamjegl.activity.domain.LATEST_OFFSET
 import com.github.teamjegl.activity.domain.PrincipalRef
 import com.github.teamjegl.activity.domain.PrincipalType
 import com.github.teamjegl.activity.domain.RecordView
 import com.github.teamjegl.activity.domain.RecordViewing
+import com.github.teamjegl.activity.domain.Relation
 import com.github.teamjegl.activity.domain.Verification
 import com.github.teamjegl.activity.domain.VerificationLevel
 import com.github.teamjegl.activity.domain.VerificationStatus
 import com.github.teamjegl.activity.domain.ViewingRecord
+import com.github.teamjegl.activity.domain.Visibility
 import com.github.teamjegl.activity.domain.uuid7
 import java.time.Clock
 import java.time.Instant
@@ -64,12 +65,33 @@ data class PublicRecord(
     val verification: Verification,
 )
 
-/** Outbox event already wrapped in the platform-common 1.4.0 CloudEvent envelope. */
+/** Outbox event already wrapped in the platform-common 1.4.0 CloudEvent envelope. id = CloudEvent id. */
 data class OutboxEvent(
     val eventId: UUID,
-    val recordId: UUID,
+    val topic: String,
+    val key: String,
     val envelope: Map<String, Any>,
 )
+
+/**
+ * Follow and block relations owned by social-service. To be backed by the social internal batch API
+ * (scope social.relationship:read, contract in progress). Returns null while the relation cannot be determined;
+ * callers must then fail closed.
+ */
+fun interface RelationshipPort {
+    fun relation(
+        ownerId: UUID,
+        viewerId: UUID,
+    ): Relation?
+}
+
+/** Default until the social batch API exists: the relation is unknown, so nothing is shared with other users. */
+object UnavailableRelationships : RelationshipPort {
+    override fun relation(
+        ownerId: UUID,
+        viewerId: UUID,
+    ): Relation? = null
+}
 
 interface ActivityStore {
     fun findDaily(
@@ -104,10 +126,10 @@ interface ActivityStore {
         limit: Int,
     ): List<RecordView>
 
-    /** Records of [ownerId] that [viewerId] may see: PUBLIC, content approved and public, no block in either direction. */
+    /** Records of [ownerId] with one of [visibilities] whose content is approved and public. */
     fun visibleRecords(
         ownerId: UUID,
-        viewerId: UUID,
+        visibilities: Set<Visibility>,
         cursor: Cursor?,
         limit: Int,
     ): List<PublicRecord>
@@ -117,10 +139,10 @@ const val MAX_PAGE = 50
 
 class ActivityService(
     private val store: ActivityStore,
+    private val relationships: RelationshipPort,
     private val clock: Clock,
 ) {
     fun record(command: RecordViewing): Recorded {
-        requireNotFuture(command.viewedOn)
         val existing = store.findDaily(command.userId, command.contentId, command.viewedOn)
         return if (existing != null) Recorded(store.view(existing.recordId), created = false) else create(command)
     }
@@ -150,7 +172,7 @@ class ActivityService(
                 createdAt = now,
             )
         val eventId = uuid7(now)
-        val event = OutboxEvent(eventId, record.recordId, RecordEvents.created(eventId, record, verification))
+        val event = RecordEvents.outbox(eventId, record.recordId, RecordEvents.created(eventId, record, verification))
         if (store.create(record, verification, event)) return Recorded(store.view(record.recordId), created = true)
         // A concurrent request with the same (user, content, date) key won the insert; return its record.
         val winner = store.findDaily(command.userId, command.contentId, command.viewedOn) ?: error("Daily record vanished")
@@ -158,7 +180,6 @@ class ActivityService(
     }
 
     fun correct(command: CorrectViewing): RecordView {
-        requireNotFuture(command.viewedOn)
         val record = owned(command.userId, command.recordId)
         if (record.version != command.expectedVersion) throw ActivityFailure(Failure.RECORD_VERSION_CONFLICT)
         require(record.viewedOn != command.viewedOn) { "Correction must change the viewing date" }
@@ -174,7 +195,11 @@ class ActivityService(
                 correctedAt = now,
             )
         val eventId = uuid7(now)
-        store.correct(record, correction, OutboxEvent(eventId, record.recordId, RecordEvents.corrected(eventId, record, correction)))
+        store.correct(
+            record,
+            correction,
+            RecordEvents.outbox(eventId, record.recordId, RecordEvents.corrected(eventId, record, correction)),
+        )
         return store.view(record.recordId)
     }
 
@@ -198,7 +223,11 @@ class ActivityService(
         cursor: String?,
         limit: Int,
     ): Page<PublicRecord> {
-        val items = store.visibleRecords(ownerId, viewerId, Cursor.decode(cursor), checkLimit(limit) + 1)
+        val decoded = Cursor.decode(cursor)
+        val size = checkLimit(limit)
+        val visibilities = visibilities(ownerId, viewerId)
+        if (visibilities.isEmpty()) return Page(emptyList(), null)
+        val items = store.visibleRecords(ownerId, visibilities, decoded, size + 1)
         return page(items, limit) { Cursor(it.record.viewedOn, it.record.recordId) }
     }
 
@@ -207,8 +236,21 @@ class ActivityService(
         recordId: UUID,
     ): ViewingRecord = store.findRecord(recordId)?.takeIf { it.userId == userId } ?: throw ActivityFailure(Failure.RECORD_NOT_FOUND)
 
-    private fun requireNotFuture(viewedOn: LocalDate) {
-        require(!viewedOn.isAfter(LocalDate.now(clock.withZone(LATEST_OFFSET)))) { "Viewing date is in the future" }
+    /**
+     * D-V41-32 visibility for another viewer. Fails closed: an unknown relation (social API not available) or a block
+     * in either direction shares nothing; FOLLOWERS needs a confirmed follow.
+     */
+    private fun visibilities(
+        ownerId: UUID,
+        viewerId: UUID,
+    ): Set<Visibility> {
+        if (ownerId == viewerId) return Visibility.entries.toSet()
+        val relation = relationships.relation(ownerId, viewerId)
+        return when {
+            relation == null || relation.ownerBlockedViewer || relation.viewerBlockedOwner -> emptySet()
+            relation.viewerFollowsOwner -> setOf(Visibility.PUBLIC, Visibility.FOLLOWERS)
+            else -> setOf(Visibility.PUBLIC)
+        }
     }
 
     private fun checkLimit(limit: Int): Int {

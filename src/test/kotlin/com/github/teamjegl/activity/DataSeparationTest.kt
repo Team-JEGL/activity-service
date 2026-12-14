@@ -41,8 +41,13 @@ class DataSeparationTest {
     }
 
     @Test
+    fun `follow and block relations are not copied`() {
+        assertThat(tables).noneMatch { it.contains("follow") || it.contains("block") || it.contains("social") }
+    }
+
+    @Test
     fun `data owned by other services is only kept as a reference read model`() {
-        val owned = setOf("viewing_record", "viewing_record_correction", "activity_verification", "record_outbox", "consumed_event")
+        val owned = setOf("viewing_record", "viewing_record_correction", "activity_verification", "outbox_event", "consumed_event")
         assertThat(tables - owned).allMatch { it.endsWith("_reference") }
     }
 

@@ -2,8 +2,9 @@ package com.github.teamjegl.activity
 
 import com.github.teamjegl.activity.adapter.CONTENT_TOPIC
 import com.github.teamjegl.activity.adapter.RecordRelay
-import com.github.teamjegl.activity.adapter.SOCIAL_RELATIONSHIP_TOPIC
 import com.github.teamjegl.activity.application.RECORD_TOPIC
+import com.github.teamjegl.activity.application.RelationshipPort
+import com.github.teamjegl.activity.domain.Relation
 import com.github.teamjegl.activity.domain.uuid7
 import com.nimbusds.jose.JOSEObjectType
 import com.nimbusds.jose.JWSAlgorithm
@@ -16,15 +17,25 @@ import com.nimbusds.jose.jwk.gen.RSAKeyGenerator
 import com.nimbusds.jwt.JWTClaimsSet
 import com.sun.net.httpserver.HttpServer
 import org.apache.kafka.clients.consumer.KafkaConsumer
+import org.apache.kafka.clients.producer.ProducerRecord
 import org.apache.kafka.common.serialization.StringDeserializer
 import org.assertj.core.api.Assertions.assertThat
+import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.Test
+import org.mockito.ArgumentMatchers.any
+import org.mockito.Mockito.mock
+import org.mockito.Mockito.`when`
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
+import org.springframework.boot.test.context.TestConfiguration
 import org.springframework.boot.test.web.server.LocalServerPort
+import org.springframework.context.annotation.Bean
+import org.springframework.context.annotation.Import
+import org.springframework.context.annotation.Primary
 import org.springframework.jdbc.core.simple.JdbcClient
 import org.springframework.kafka.core.KafkaTemplate
+import org.springframework.kafka.support.SendResult
 import org.springframework.test.context.DynamicPropertyRegistry
 import org.springframework.test.context.DynamicPropertySource
 import org.springframework.transaction.support.TransactionTemplate
@@ -45,10 +56,30 @@ import java.time.ZoneOffset
 import java.util.Date
 import java.util.UUID
 import java.util.concurrent.Callable
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
+/** Test double for the social-service relation API. Unknown pairs stay null, as in production (fail-closed). */
+object FakeRelationships : RelationshipPort {
+    val relations = ConcurrentHashMap<Pair<UUID, UUID>, Relation>()
+
+    override fun relation(
+        ownerId: UUID,
+        viewerId: UUID,
+    ): Relation? = relations[ownerId to viewerId]
+}
+
+@TestConfiguration(proxyBeanMethods = false)
+class FakeRelationshipConfig {
+    @Bean
+    @Primary
+    fun fakeRelationships(): RelationshipPort = FakeRelationships
+}
+
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@Import(FakeRelationshipConfig::class)
 class ActivityIntegrationTest {
     @LocalServerPort
     private var port: Int = 0
@@ -68,41 +99,65 @@ class ActivityIntegrationTest {
     private val today: LocalDate = LocalDate.now(ZoneOffset.UTC)
 
     @Test
-    fun `requests need a user token with the activity scope`() {
+    fun `requests need a user token for the configured audience and scope`() {
         assertThat(request("GET", "/viewing-records", null).statusCode()).isEqualTo(401)
         val wrongScope = request("GET", "/viewing-records", token(id(), scope = "content:read"))
         assertThat(wrongScope.statusCode()).isEqualTo(403)
         assertThat(wrongScope.body()).contains("AUTH_INSUFFICIENT_SCOPE")
         val readOnly = request("POST", "/viewing-records", token(id(), scope = READ_SCOPE), body(id(), today, "WEB"))
         assertThat(readOnly.statusCode()).isEqualTo(403)
-        val wrongAudience = request("GET", "/viewing-records", token(id(), audience = listOf("challenge-service")))
-        assertThat(wrongAudience.statusCode()).isEqualTo(401)
+        assertThat(request("GET", "/viewing-records", token(id(), audience = listOf("challenge-service"))).statusCode()).isEqualTo(401)
     }
 
     @Test
-    fun `only approved content can be recorded and the local reference follows content events`() {
+    fun `required claims follow the auth interface and a string audience is accepted`() {
+        assertThat(request("GET", "/viewing-records", token(id(), audience = AUDIENCE)).statusCode()).isEqualTo(200)
+        assertThat(request("GET", "/viewing-records", token(id(), drop = setOf("jti"))).statusCode()).isEqualTo(401)
+        assertThat(request("GET", "/viewing-records", token(id(), drop = setOf("client_id"))).statusCode()).isEqualTo(401)
+        listOf("sid", "roles", "amr", "auth_time").forEach { claim ->
+            val response = request("GET", "/viewing-records", token(id(), drop = setOf(claim)))
+            assertThat(response.statusCode()).describedAs(claim).isEqualTo(403)
+            assertThat(response.body()).contains("AUTH_FORBIDDEN")
+        }
+        val service = id()
+        val serviceToken = token(service, clientId = service.toString(), drop = setOf("sid", "roles", "amr", "auth_time"))
+        assertThat(request("GET", "/viewing-records", serviceToken).statusCode()).isEqualTo(403)
+    }
+
+    @Test
+    fun `only approved content can be recorded and content state follows data version`() {
         val user = id()
         val content = id()
         val missing = request("POST", "/viewing-records", token(user), body(content, today, "WEB"))
         assertThat(missing.statusCode()).isEqualTo(422)
         assertThat(missing.body()).contains("CONTENT_NOT_APPROVED")
 
-        publishContent(content, "content.catalog.item-registered.v1", reviewStatus = "PENDING")
+        // v1 without data.version is de-duplicated but never applied (E1-D09).
+        val unversioned = publishContent(content, "content.catalog.item-approved.v1", version = null)
+        awaitConsumed(unversioned)
+        assertThat(reviewStatus(content)).isNull()
+
+        publishContent(content, "content.catalog.item-registered.v2", version = 1, reviewStatus = "PENDING")
         awaitTrue { reviewStatus(content) == "PENDING" }
         assertThat(request("POST", "/viewing-records", token(user), body(content, today, "WEB")).statusCode()).isEqualTo(422)
 
-        publishContent(content, "content.catalog.item-approved.v1")
+        publishContent(content, "content.catalog.item-approved.v2", version = 2)
         awaitTrue { reviewStatus(content) == "APPROVED" }
         assertThat(request("POST", "/viewing-records", token(user), body(content, today, "WEB")).statusCode()).isEqualTo(201)
 
-        publishContent(content, "content.catalog.item-rejected.v1")
+        publishContent(content, "content.catalog.item-rejected.v2", version = 3, visibility = null)
         awaitTrue { reviewStatus(content) == "REJECTED" }
-        val afterReject = request("POST", "/viewing-records", token(user), body(content, today.minusDays(1), "WEB"))
-        assertThat(afterReject.statusCode()).isEqualTo(422)
-        // An older event never overwrites a newer state.
-        val stale = publishContent(content, "content.catalog.item-approved.v1", time = Instant.parse("2020-01-01T00:00:00Z"))
-        awaitTrue { count("select count(*) from consumed_event where event_id = ?", stale) == 1L }
+        assertThat(contentVisibility(content)).isEqualTo("PUBLIC")
+        assertThat(request("POST", "/viewing-records", token(user), body(content, today.minusDays(1), "WEB")).statusCode())
+            .isEqualTo(422)
+
+        // A late redelivery with an older or equal version never overwrites the newer state.
+        awaitConsumed(publishContent(content, "content.catalog.item-approved.v2", version = 2))
+        awaitConsumed(publishContent(content, "content.catalog.item-approved.v2", version = 3))
         assertThat(reviewStatus(content)).isEqualTo("REJECTED")
+
+        publishContent(content, "content.catalog.item-updated.v1", version = 4, reviewStatus = "APPROVED", visibility = "PRIVATE")
+        awaitTrue { reviewStatus(content) == "APPROVED" && contentVisibility(content) == "PRIVATE" }
     }
 
     @Test
@@ -127,18 +182,14 @@ class ActivityIntegrationTest {
         assertThat(next.statusCode()).isEqualTo(201)
         assertThat(json.readTree(next.body()).path("platform").asString()).isEqualTo("PROJECT_B")
         assertThat(json.readTree(next.body()).path("round").asInt()).isEqualTo(1)
-        assertThat(
-            json
-                .readTree(request("GET", "/viewing-records/${record.path("recordId").asString()}", token(user)).body())
-                .path("round")
-                .asInt(),
-        ).isEqualTo(2)
+        val firstAgain = request("GET", "/viewing-records/${record.path("recordId").asString()}", token(user))
+        assertThat(json.readTree(firstAgain.body()).path("round").asInt()).isEqualTo(2)
 
         assertThat(count("select count(*) from viewing_record where user_id = ?", user)).isEqualTo(2)
         assertThat(
             count("select count(*) from activity_verification v join viewing_record r on r.id = v.record_id where r.user_id = ?", user),
         ).isEqualTo(2)
-        assertThat(count("select count(*) from record_outbox o join viewing_record r on r.id = o.record_id where r.user_id = ?", user))
+        assertThat(count("select count(*) from outbox_event o join viewing_record r on r.id::text = o.key where r.user_id = ?", user))
             .isEqualTo(2)
     }
 
@@ -146,49 +197,60 @@ class ActivityIntegrationTest {
     fun `concurrent requests for the same day create a single record`() {
         val user = id()
         val content = approvedContent()
-        val pool = Executors.newFixedThreadPool(4)
         val statuses =
-            try {
-                pool
-                    .invokeAll(
-                        List(4) { i ->
-                            Callable {
-                                request(
-                                    "POST",
-                                    "/viewing-records",
-                                    token(user),
-                                    body(
-                                        content,
-                                        today,
-                                        if (i % 2 ==
-                                            0
-                                        ) {
-                                            "WEB"
-                                        } else {
-                                            "PROJECT_B"
-                                        },
-                                    ),
-                                ).statusCode()
-                            }
-                        },
-                    ).map { it.get() }
-            } finally {
-                pool.shutdown()
-            }
+            parallel(
+                List(4) { i ->
+                    {
+                        request("POST", "/viewing-records", token(user), body(content, today, if (i % 2 == 0) "WEB" else "PROJECT_B"))
+                            .statusCode()
+                    }
+                },
+            )
         assertThat(statuses.count { it == 201 }).isEqualTo(1)
         assertThat(statuses.count { it == 200 }).isEqualTo(3)
         assertThat(count("select count(*) from viewing_record where user_id = ?", user)).isEqualTo(1)
     }
 
     @Test
+    fun `a creation racing a correction to the same day leaves one record for that day`() {
+        repeat(5) {
+            val user = id()
+            val content = approvedContent()
+            val target = today.minusDays(10)
+            val existing = recordId(request("POST", "/viewing-records", token(user), body(content, today, "WEB")))
+            val (create, correct) =
+                parallel(
+                    listOf(
+                        { request("POST", "/viewing-records", token(user), body(content, target, "WEB")) },
+                        { request("POST", "/viewing-records/$existing/corrections", token(user), correction(target, 1)) },
+                    ),
+                )
+            assertThat(count("select count(*) from viewing_record where user_id = ? and viewed_on = ?", user, target)).isEqualTo(1)
+            if (correct.statusCode() == 200) {
+                assertThat(create.statusCode()).isEqualTo(200)
+                assertThat(recordId(create)).isEqualTo(existing)
+            } else {
+                assertThat(correct.statusCode()).isEqualTo(409)
+                assertThat(correct.body()).contains("RECORD_DATE_TAKEN")
+                assertThat(create.statusCode()).isEqualTo(201)
+            }
+        }
+    }
+
+    @Test
     fun `invalid input is rejected`() {
         val user = id()
         val content = approvedContent()
-        val future = request("POST", "/viewing-records", token(user), body(content, today.plusDays(2), "WEB"))
-        assertThat(future.statusCode()).isEqualTo(400)
-        assertThat(future.body()).contains("VALIDATION_FAILED")
         assertThat(request("POST", "/viewing-records", token(user), """{"contentId":"$content"}""").statusCode()).isEqualTo(400)
         assertThat(request("POST", "/viewing-records", token(user), body(content, today, "DISCORD")).statusCode()).isEqualTo(400)
+        assertThat(
+            request(
+                "POST",
+                "/viewing-records",
+                token(user),
+                body(content, today, "WEB").replace(today.toString(), "2026-13-01"),
+            ).statusCode(),
+        ).isEqualTo(400)
         assertThat(request("GET", "/viewing-records?limit=0", token(user)).statusCode()).isEqualTo(400)
         assertThat(request("GET", "/viewing-records?cursor=broken", token(user)).statusCode()).isEqualTo(400)
         assertThat(request("GET", "/viewing-records/not-a-uuid", token(user)).statusCode()).isEqualTo(400)
@@ -207,8 +269,7 @@ class ActivityIntegrationTest {
         val stale = request("POST", "/viewing-records/$day2/corrections", token(user), correction(today.minusDays(5), 7))
         assertThat(stale.statusCode()).isEqualTo(409)
         assertThat(stale.body()).contains("RECORD_VERSION_CONFLICT")
-        val same = request("POST", "/viewing-records/$day2/corrections", token(user), correction(today, 1))
-        assertThat(same.statusCode()).isEqualTo(400)
+        assertThat(request("POST", "/viewing-records/$day2/corrections", token(user), correction(today, 1)).statusCode()).isEqualTo(400)
         val foreign = request("POST", "/viewing-records/$day2/corrections", token(id()), correction(today.minusDays(5), 1))
         assertThat(foreign.statusCode()).isEqualTo(404)
         assertThat(request("GET", "/viewing-records/$day2", token(id())).statusCode()).isEqualTo(404)
@@ -233,7 +294,7 @@ class ActivityIntegrationTest {
         assertThat(again.statusCode()).isEqualTo(201)
         assertThat(recordId(again)).isNotIn(day1, day2)
         assertThat(count("select count(*) from viewing_record_correction where record_id = ?", day2)).isEqualTo(1)
-        assertThat(count("select count(*) from record_outbox where record_id = ?", day2)).isEqualTo(2)
+        assertThat(count("select count(*) from outbox_event where key = ?", day2.toString())).isEqualTo(2)
     }
 
     @Test
@@ -251,7 +312,7 @@ class ActivityIntegrationTest {
     }
 
     @Test
-    fun `other users see only public records of public approved content without a block`() {
+    fun `other users see records by visibility, follow and blocks in both directions, failing closed`() {
         val owner = id()
         val viewer = id()
         val content = approvedContent()
@@ -260,50 +321,49 @@ class ActivityIntegrationTest {
         request("POST", "/viewing-records", token(owner), body(content, today.minusDays(1), "WEB", "PRIVATE"))
         request("POST", "/viewing-records", token(owner), body(content, today.minusDays(2), "WEB", "FOLLOWERS"))
         request("POST", "/viewing-records", token(owner), body(hiddenContent, today, "WEB", "PUBLIC"))
-        publishContent(hiddenContent, "content.catalog.item-updated.v1", reviewStatus = "APPROVED", visibility = "PRIVATE")
+        publishContent(hiddenContent, "content.catalog.item-updated.v1", version = 2, reviewStatus = "APPROVED", visibility = "PRIVATE")
         awaitTrue { contentVisibility(hiddenContent) == "PRIVATE" }
 
-        assertThat(visibleTo(owner, viewer)).containsExactly(content.toString())
+        // Unknown relation (social API unavailable): nothing is shared, FOLLOWERS stays owner-only.
+        assertThat(visibleTo(owner, viewer)).isEmpty()
+        assertThat(visibleTo(owner, owner)).containsExactly(today.toString(), today.minusDays(1).toString(), today.minusDays(2).toString())
 
-        val block = id()
-        publishBlock(block, owner, viewer, "social.relationship.block-created.v2", 1)
-        awaitTrue { visibleTo(owner, viewer).isEmpty() }
-        assertThat(visibleTo(viewer, owner)).isEmpty()
-        publishBlock(block, owner, viewer, "social.relationship.block-deleted.v2", 2)
-        awaitTrue { visibleTo(owner, viewer).isNotEmpty() }
-        // A late replay of an older version does not revive the block.
-        publishBlock(block, owner, viewer, "social.relationship.block-created.v2", 1)
-        val other = id()
-        publishBlock(id(), other, viewer, "social.relationship.block-created.v2", 1)
-        awaitTrue { visibleTo(other, viewer).isEmpty() && activeBlocks(other) == 1L }
-        assertThat(visibleTo(owner, viewer)).containsExactly(content.toString())
+        FakeRelationships.relations[owner to viewer] =
+            Relation(ownerBlockedViewer = false, viewerBlockedOwner = false, viewerFollowsOwner = false)
+        assertThat(visibleTo(owner, viewer)).containsExactly(today.toString())
+        FakeRelationships.relations[owner to viewer] =
+            Relation(ownerBlockedViewer = false, viewerBlockedOwner = false, viewerFollowsOwner = true)
+        assertThat(visibleTo(owner, viewer)).containsExactly(today.toString(), today.minusDays(2).toString())
+        FakeRelationships.relations[owner to viewer] =
+            Relation(ownerBlockedViewer = true, viewerBlockedOwner = false, viewerFollowsOwner = true)
+        assertThat(visibleTo(owner, viewer)).isEmpty()
+        FakeRelationships.relations[owner to viewer] =
+            Relation(ownerBlockedViewer = false, viewerBlockedOwner = true, viewerFollowsOwner = true)
+        assertThat(visibleTo(owner, viewer)).isEmpty()
+
+        FakeRelationships.relations[owner to viewer] =
+            Relation(ownerBlockedViewer = false, viewerBlockedOwner = false, viewerFollowsOwner = false)
         val record = json.readTree(request("GET", "/users/$owner/viewing-records", token(viewer)).body()).path("items").get(0)
         assertThat(record.has("platform")).isFalse()
         assertThat(record.has("corrections")).isFalse()
+        assertThat(record.has("visibility")).isFalse()
     }
 
     @Test
     fun `duplicate and foreign events are applied once or rejected`() {
         val content = id()
-        val event = contentEvent(content, "content.catalog.item-approved.v1", null, "PUBLIC", Instant.now())
-        val eventId = json.readTree(event).path("id").asString()
+        val event = contentEvent(content, "content.catalog.item-approved.v2", 1, null, "PUBLIC")
+        val eventId = UUID.fromString(json.readTree(event).path("id").asString())
         kafka.send(CONTENT_TOPIC, content.toString(), event).get(10, TimeUnit.SECONDS)
         kafka.send(CONTENT_TOPIC, content.toString(), event).get(10, TimeUnit.SECONDS)
         awaitTrue { reviewStatus(content) == "APPROVED" }
-        assertThat(count("select count(*) from consumed_event where event_id = ?", UUID.fromString(eventId))).isEqualTo(1)
+        assertThat(count("select count(*) from consumed_event where event_id = ?", eventId)).isEqualTo(1)
 
-        val forged =
-            contentEvent(
-                id(),
-                "content.catalog.item-approved.v1",
-                null,
-                "PUBLIC",
-                Instant.now(),
-            ).replace("/content-service", "/user-service")
+        val forged = contentEvent(id(), "content.catalog.item-approved.v2", 1, null, "PUBLIC").replace("/content-service", "/user-service")
         kafka.send(CONTENT_TOPIC, "x", forged).get(10, TimeUnit.SECONDS)
-        val ignored = contentEvent(id(), "content.preference.like-added.v1", null, null, Instant.now())
+        val ignored = contentEvent(id(), "content.preference.like-added.v1", 1, null, null)
         kafka.send(CONTENT_TOPIC, "y", ignored).get(10, TimeUnit.SECONDS)
-        awaitTrue { count("select count(*) from consumed_event where type = 'content.preference.like-added.v1'") >= 1 }
+        awaitConsumed(UUID.fromString(json.readTree(ignored).path("id").asString()))
         assertThat(
             count("select count(*) from consumed_event where event_id = ?", UUID.fromString(json.readTree(forged).path("id").asString())),
         ).isZero()
@@ -315,13 +375,58 @@ class ActivityIntegrationTest {
         val content = approvedContent()
         val record = recordId(request("POST", "/viewing-records", token(user), body(content, today, "PROJECT_B")))
         request("POST", "/viewing-records/$record/corrections", token(user), correction(today.minusDays(3), 1))
+        drain()
+        assertThat(count("select count(*) from outbox_event where key = ? and published_at is null", record.toString())).isZero()
+
+        val mine = consume(record.toString(), 2)
+        assertThat(mine.map { it.path("type").asString() }).containsExactly("activity.record.created.v1", "activity.record.corrected.v1")
+        mine.forEach {
+            assertThat(Contracts.envelopeErrors(json.writeValueAsString(it))).isEmpty()
+            assertThat(Contracts.dataErrors(it.path("type").asString(), json.writeValueAsString(it.path("data")))).isEmpty()
+            assertThat(it.path("partitionkey").asString()).isEqualTo(record.toString())
+            assertThat(it.path("correlationid").asString()).isEqualTo(it.path("id").asString())
+        }
+        assertThat(mine[0].path("data").path("platform").asString()).isEqualTo("PROJECT_B")
+        assertThat(mine[1].path("data").path("previousViewedOn").asString()).isEqualTo(today.toString())
+    }
+
+    @Test
+    fun `a failed broker ACK keeps the event and the retry publishes the same event id`() {
+        drain()
+        val user = id()
+        val content = approvedContent()
+        val record = recordId(request("POST", "/viewing-records", token(user), body(content, today, "WEB")))
+        val outboxId =
+            jdbc
+                .sql("select id from outbox_event where key = ?")
+                .param(record.toString())
+                .query(UUID::class.java)
+                .single()
+
+        @Suppress("UNCHECKED_CAST")
+        val failing = mock(KafkaTemplate::class.java) as KafkaTemplate<String, String>
+        `when`(failing.send(any<ProducerRecord<String, String>>()))
+            .thenReturn(CompletableFuture.failedFuture<SendResult<String, String>>(IllegalStateException("broker down")))
+        assertThatThrownBy { RecordRelay(jdbc, tx, failing).sendNext() }.hasRootCauseMessage("broker down")
+        assertThat(count("select count(*) from outbox_event where id = ? and published_at is null", outboxId)).isEqualTo(1)
+
+        drain()
+        val published = consume(record.toString(), 1)
+        assertThat(published.map { it.path("id").asString() }).containsExactly(outboxId.toString())
+    }
+
+    private fun drain() {
         val relay = RecordRelay(jdbc, tx, kafka)
         while (relay.sendNext()) {
-            // drain
+            // publish everything pending
         }
-        assertThat(count("select count(*) from record_outbox where published_at is null")).isZero()
+    }
 
-        val events = mutableListOf<Pair<String, JsonNode>>()
+    private fun consume(
+        key: String,
+        expected: Int,
+    ): List<JsonNode> {
+        val events = mutableListOf<JsonNode>()
         KafkaConsumer(
             mapOf<String, Any>(
                 "bootstrap.servers" to broker.bootstrapServers,
@@ -333,19 +438,22 @@ class ActivityIntegrationTest {
         ).use { consumer ->
             consumer.subscribe(listOf(RECORD_TOPIC))
             val deadline = Instant.now().plusSeconds(30)
-            while (events.count { it.first == record.toString() } < 2 && Instant.now() < deadline) {
-                consumer.poll(Duration.ofMillis(500)).forEach { events += it.key() to json.readTree(it.value()) }
+            while (events.size < expected && Instant.now() < deadline) {
+                consumer.poll(Duration.ofMillis(500)).filter { it.key() == key }.forEach { events.add(json.readTree(it.value())) }
             }
+            // Give a duplicate a chance to show up.
+            consumer.poll(Duration.ofMillis(500)).filter { it.key() == key }.forEach { events.add(json.readTree(it.value())) }
         }
-        val mine = events.filter { it.first == record.toString() }.map { it.second }
-        assertThat(mine.map { it.path("type").asString() }).containsExactly("activity.record.created.v1", "activity.record.corrected.v1")
-        mine.forEach {
-            assertThat(Contracts.envelopeErrors(json.writeValueAsString(it))).isEmpty()
-            assertThat(Contracts.dataErrors(it.path("type").asString(), json.writeValueAsString(it.path("data")))).isEmpty()
-            assertThat(it.path("partitionkey").asString()).isEqualTo(record.toString())
+        return events
+    }
+
+    private fun <T> parallel(tasks: List<() -> T>): List<T> {
+        val pool = Executors.newFixedThreadPool(tasks.size)
+        return try {
+            pool.invokeAll(tasks.map { Callable { it() } }).map { it.get() }
+        } finally {
+            pool.shutdown()
         }
-        assertThat(mine[0].path("data").path("platform").asString()).isEqualTo("PROJECT_B")
-        assertThat(mine[1].path("data").path("previousViewedOn").asString()).isEqualTo(today.toString())
     }
 
     private fun visibleTo(
@@ -356,11 +464,11 @@ class ActivityIntegrationTest {
             .readTree(request("GET", "/users/$owner/viewing-records", token(viewer)).body())
             .path("items")
             .nodeList()
-            .map { it.path("contentId").asString() }
+            .map { it.path("viewedOn").asString() }
 
     private fun approvedContent(): UUID {
         val content = id()
-        publishContent(content, "content.catalog.item-approved.v1")
+        publishContent(content, "content.catalog.item-approved.v2", version = 1)
         awaitTrue { reviewStatus(content) == "APPROVED" }
         return content
     }
@@ -368,11 +476,11 @@ class ActivityIntegrationTest {
     private fun publishContent(
         content: UUID,
         type: String,
+        version: Long?,
         reviewStatus: String? = null,
-        visibility: String = "PUBLIC",
-        time: Instant = Instant.now(),
+        visibility: String? = "PUBLIC",
     ): UUID {
-        val event = contentEvent(content, type, reviewStatus, visibility, time)
+        val event = contentEvent(content, type, version, reviewStatus, visibility)
         kafka.send(CONTENT_TOPIC, content.toString(), event).get(10, TimeUnit.SECONDS)
         return UUID.fromString(json.readTree(event).path("id").asString())
     }
@@ -380,55 +488,33 @@ class ActivityIntegrationTest {
     private fun contentEvent(
         content: UUID,
         type: String,
+        version: Long?,
         reviewStatus: String?,
         visibility: String?,
-        time: Instant,
     ): String {
         val data =
             buildMap {
                 put("contentId", content.toString())
-                put("categoryKey", "movie")
+                version?.let { put("version", it) }
+                if (!type.contains("rejected")) put("categoryKey", "movie")
                 reviewStatus?.let { put("reviewStatus", it) }
                 visibility?.let { put("visibility", it) }
             }
-        return json.writeValueAsString(cloudEvent("/content-service", type, "content/$content", time, data))
-    }
-
-    private fun publishBlock(
-        block: UUID,
-        blocker: UUID,
-        blocked: UUID,
-        type: String,
-        version: Long,
-    ) {
-        val data =
+        val event =
             mapOf(
-                "blockId" to block.toString(),
-                "blockerId" to blocker.toString(),
-                "blockedId" to blocked.toString(),
-                "version" to version,
+                "specversion" to "1.0",
+                "id" to id().toString(),
+                "source" to "/content-service",
+                "type" to type,
+                "subject" to "content/$content",
+                "time" to Instant.now().toString(),
+                "datacontenttype" to "application/json",
+                "data" to data,
             )
-        val event = json.writeValueAsString(cloudEvent("/social-service", type, "block/$block", Instant.now(), data))
-        kafka.send(SOCIAL_RELATIONSHIP_TOPIC, block.toString(), event).get(10, TimeUnit.SECONDS)
+        return json.writeValueAsString(event)
     }
 
-    private fun cloudEvent(
-        source: String,
-        type: String,
-        subject: String,
-        time: Instant,
-        data: Map<String, Any>,
-    ): Map<String, Any> =
-        mapOf(
-            "specversion" to "1.0",
-            "id" to id().toString(),
-            "source" to source,
-            "type" to type,
-            "subject" to subject,
-            "time" to time.toString(),
-            "datacontenttype" to "application/json",
-            "data" to data,
-        )
+    private fun awaitConsumed(eventId: UUID) = awaitTrue { count("select count(*) from consumed_event where event_id = ?", eventId) == 1L }
 
     private fun reviewStatus(content: UUID): String? =
         jdbc
@@ -445,9 +531,6 @@ class ActivityIntegrationTest {
             .query(String::class.java)
             .optional()
             .orElse(null)
-
-    private fun activeBlocks(blocker: UUID): Long =
-        count("select count(*) from social_block_reference where blocker_id = ? and active", blocker)
 
     private fun count(
         sql: String,
@@ -501,7 +584,9 @@ class ActivityIntegrationTest {
     private fun token(
         user: UUID,
         scope: String = "$READ_SCOPE $WRITE_SCOPE",
-        audience: Any = listOf("activity-service", "web-bff"),
+        audience: Any = listOf(AUDIENCE, "web-bff"),
+        clientId: String = "web-bff",
+        drop: Set<String> = emptySet(),
     ): String {
         val now = Instant.now()
         val claims =
@@ -512,10 +597,12 @@ class ActivityIntegrationTest {
                 .issueTime(Date.from(now))
                 .expirationTime(Date.from(now.plusSeconds(300)))
                 .jwtID(id().toString())
-                .claim("client_id", "web-bff")
+                .claim("client_id", clientId)
                 .claim("scope", scope)
                 .claim("roles", listOf("USER"))
                 .claim("sid", id().toString())
+                .claim("auth_time", now.epochSecond)
+                .claim("amr", listOf("pwd"))
                 .build()
         val header =
             JWSHeader
@@ -523,12 +610,19 @@ class ActivityIntegrationTest {
                 .keyID(keyPair.keyID)
                 .type(JOSEObjectType("at+jwt"))
                 .build()
-        val raw = claims.toJSONObject().apply { put("aud", audience) }
+        val raw =
+            claims.toJSONObject().apply {
+                put("aud", audience)
+                drop.forEach { remove(it) }
+            }
         return JWSObject(header, Payload(raw)).also { it.sign(RSASSASigner(keyPair)) }.serialize()
     }
 
     companion object {
         private const val ISSUER = "https://mock-issuer.invalid"
+
+        // Test configuration values. The real audience and scopes come from auth-service registration (pending).
+        private const val AUDIENCE = "activity-service"
         private const val READ_SCOPE = "activity.record:read"
         private const val WRITE_SCOPE = "activity.record:write"
         private val postgres = PostgreSQLContainer(DockerImageName.parse("postgres:17.6-alpine"))
@@ -556,6 +650,9 @@ class ActivityIntegrationTest {
             registry.add("spring.kafka.consumer.properties.metadata.max.age.ms") { "1000" }
             registry.add("activity.jwt.issuer") { ISSUER }
             registry.add("activity.jwt.jwks") { "http://127.0.0.1:${jwks.address.port}/jwks" }
+            registry.add("activity.auth.audience") { AUDIENCE }
+            registry.add("activity.auth.read-scope") { READ_SCOPE }
+            registry.add("activity.auth.write-scope") { WRITE_SCOPE }
             registry.add("activity.outbox.enabled") { false }
         }
 

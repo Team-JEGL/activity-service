@@ -6,6 +6,8 @@ import com.github.teamjegl.activity.adapter.RecordRelay
 import com.github.teamjegl.activity.adapter.ReferenceConsumers
 import com.github.teamjegl.activity.application.ActivityService
 import com.github.teamjegl.activity.application.ActivityStore
+import com.github.teamjegl.activity.application.RelationshipPort
+import com.github.teamjegl.activity.application.UnavailableRelationships
 import org.springframework.boot.autoconfigure.SpringBootApplication
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty
 import org.springframework.boot.runApplication
@@ -34,11 +36,16 @@ class ActivityApplication {
     @Bean
     fun clock(): Clock = Clock.systemUTC()
 
+    /** Fail-closed until the social-service internal batch relation API (social.relationship:read) is available. */
+    @Bean
+    fun relationships(): RelationshipPort = UnavailableRelationships
+
     @Bean
     fun activityService(
         store: ActivityStore,
+        relationships: RelationshipPort,
         clock: Clock,
-    ): ActivityService = ActivityService(store, clock)
+    ): ActivityService = ActivityService(store, relationships, clock)
 
     @Bean
     fun referenceConsumers(

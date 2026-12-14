@@ -4,28 +4,19 @@
 --   * verified activity records ....... activity_verification
 --   * actual connection time / estimated activity time: NOT stored here (Presence/Usage, PB-D-05/06 and ai-team #48 pending)
 --   * challenge progress: owned by challenge-service, consumed from activity.record.events, NOT stored here
--- Tables suffixed _reference are local read models of data owned by other services (content-service, social-service).
+-- Tables suffixed _reference are local read models of data owned by other services (content-service).
 -- activity-service is not their source of truth and never writes them except from the owner's events.
+-- Follow and block relations are NOT copied: they are read from social-service (internal batch API, pending).
 
 create table content_reference (
     content_id uuid primary key,
     category_key text,
     review_status text not null check (review_status in ('PENDING', 'APPROVED', 'REJECTED')),
     visibility text check (visibility in ('PUBLIC', 'PRIVATE')),
-    source_time timestamptz not null,
-    updated_at timestamptz not null
-);
-
-create table social_block_reference (
-    block_id uuid primary key,
-    blocker_id uuid not null,
-    blocked_id uuid not null,
-    active boolean not null,
+    -- E1-D09: last applied content-service data.version for this contentId. Only greater versions are applied.
     version bigint not null check (version > 0),
     updated_at timestamptz not null
 );
-
-create index social_block_reference_pair on social_block_reference (blocker_id, blocked_id) where active;
 
 create table consumed_event (
     event_id uuid primary key,
@@ -71,13 +62,15 @@ create table activity_verification (
 
 create index activity_verification_record on activity_verification (record_id, created_at desc, id desc);
 
-create table record_outbox (
-    sequence bigint generated always as identity primary key,
-    event_id uuid not null unique,
-    record_id uuid not null references viewing_record(id),
+-- Common outbox shape for new services (EVENT_CONTRACT_PLAN section 3).
+create table outbox_event (
+    id uuid primary key,
+    topic text not null,
+    key text not null,
     payload jsonb not null,
     created_at timestamptz not null,
     published_at timestamptz
 );
 
-create index record_outbox_pending on record_outbox (sequence) where published_at is null;
+create index outbox_event_pending on outbox_event (created_at, id) where published_at is null;
+create index outbox_event_key_pending on outbox_event (key, created_at, id) where published_at is null;

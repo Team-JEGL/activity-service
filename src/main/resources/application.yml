@@ -30,6 +30,11 @@ spring:
         max.block.ms: 5000
 
 activity:
+  # Not registered in auth-service scopes.yaml yet. Blank values keep the API closed.
+  auth:
+    audience: ${ACTIVITY_AUTH_AUDIENCE:}
+    read-scope: ${ACTIVITY_AUTH_READ_SCOPE:}
+    write-scope: ${ACTIVITY_AUTH_WRITE_SCOPE:}
   jwt:
     issuer: ${ACTIVITY_JWT_ISSUER}
     jwks: ${ACTIVITY_JWT_JWKS_URI}

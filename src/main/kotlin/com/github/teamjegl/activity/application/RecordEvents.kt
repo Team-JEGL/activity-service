@@ -17,6 +17,13 @@ const val ACTIVITY_TYPE_CONTENT_VIEWING = "CONTENT_VIEWING"
  * Only the record-level facts are published. Presence/usage time is never sent on this topic.
  */
 object RecordEvents {
+    /** Outbox row for the common outbox_event table: topic activity.record.events, key = recordId = partitionkey. */
+    fun outbox(
+        eventId: UUID,
+        recordId: UUID,
+        envelope: Map<String, Any>,
+    ): OutboxEvent = OutboxEvent(eventId, RECORD_TOPIC, recordId.toString(), envelope)
+
     fun created(
         eventId: UUID,
         record: ViewingRecord,
@@ -83,6 +90,9 @@ object RecordEvents {
             "datacontenttype" to "application/json",
             "dataschema" to "urn:team-jegl:contracts:activity-service:event:$type",
             "partitionkey" to recordId.toString(),
+            // Required on every new event (EVENT_CONTRACT_PLAN section 3). Each created or corrected event starts a
+            // user flow of its own, so the flow is identified by this event's id. No causing event exists: no causationid.
+            "correlationid" to eventId.toString(),
             "data" to data,
         )
 }

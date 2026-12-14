@@ -7,7 +7,9 @@ info:
     Web (through web-bff) and Project-B desktop send the same request; `platform` is provenance only.
     The owner is always the token subject. The first cut creates only `SELF_REPORTED` verification status and level.
     Presence / connection time / estimated activity time are NOT part of this API (PB-D-05/06, ai-team #48 pending).
-    Scopes `activity.record:read` / `activity.record:write` are proposed; auth-service registration is pending.
+    The activity audience and scopes are NOT registered in auth-service yet. The service reads them from configuration
+    (`activity.auth.audience`, `activity.auth.read-scope`, `activity.auth.write-scope`) and rejects every request while
+    they are unset. The names below (`activity.record:read`, `activity.record:write`) are the requested registration.
 servers:
   - url: /api/v1
 security:
@@ -72,8 +74,10 @@ paths:
     get:
       summary: Another user's visible records
       description: |
-        Only PUBLIC records of content that is APPROVED and PUBLIC, and only when no active social block exists in
-        either direction (local read model of social.relationship block events). FOLLOWERS records are not shown yet.
+        D-V41-32 visibility with social block in both directions, read from social-service (internal batch API with
+        scope social.relationship:read, contract in progress). Until that API exists the relation is unknown and the
+        list is empty for every viewer other than the owner (fail-closed); FOLLOWERS records are therefore visible only
+        to their owner. Content must be APPROVED and PUBLIC.
       security: [{ bearer: [activity.record:read] }]
       parameters:
         - { name: userId, in: path, required: true, schema: { type: string, format: uuid } }
@@ -96,7 +100,7 @@ components:
       required: [contentId, viewedOn, platform]
       properties:
         contentId: { type: string, format: uuid }
-        viewedOn: { type: string, format: date, description: Must not be after the current date at UTC+14 }
+        viewedOn: { type: string, format: date, description: Civil viewing date. Date boundary / time zone policy is undecided }
         platform: { enum: [WEB, PROJECT_B] }
         visibility: { enum: [PRIVATE, FOLLOWERS, PUBLIC], default: PRIVATE }
     Verification:

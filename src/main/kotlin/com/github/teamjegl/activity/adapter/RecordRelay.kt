@@ -1,17 +1,20 @@
 package com.github.teamjegl.activity.adapter
 
-import com.github.teamjegl.activity.application.RECORD_TOPIC
 import org.apache.kafka.clients.producer.ProducerRecord
 import org.apache.kafka.common.header.internals.RecordHeader
 import org.springframework.jdbc.core.simple.JdbcClient
 import org.springframework.kafka.core.KafkaTemplate
 import org.springframework.scheduling.annotation.Scheduled
 import org.springframework.transaction.support.TransactionTemplate
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 private const val ACK_TIMEOUT_SECONDS = 10L
 
-/** Transactional outbox relay for `activity.record.events`. Events of one record are published in outbox order. */
+/**
+ * Relay for the common `outbox_event` table. At-least-once: a row is marked published only after the broker ACK, so a
+ * failed or timed-out send is retried later with the same CloudEvent id. Events of one key are sent in creation order.
+ */
 class RecordRelay(
     private val jdbc: JdbcClient,
     private val tx: TransactionTemplate,
@@ -24,23 +27,31 @@ class RecordRelay(
                 jdbc
                     .sql(
                         """
-                        select sequence, record_id, payload::text as payload from record_outbox pending
+                        select id, topic, key, payload::text as payload from outbox_event pending
                         where published_at is null and not exists (
-                            select 1 from record_outbox earlier
-                            where earlier.record_id = pending.record_id
-                                and earlier.sequence < pending.sequence and earlier.published_at is null
+                            select 1 from outbox_event earlier
+                            where earlier.key = pending.key and earlier.published_at is null
+                                and (earlier.created_at, earlier.id) < (pending.created_at, pending.id)
                         )
-                        order by sequence limit 1 for update skip locked
+                        order by created_at, id limit 1 for update skip locked
                         """.trimIndent(),
-                    ).query { rs, _ -> Triple(rs.getLong("sequence"), rs.getString("record_id"), rs.getString("payload")) }
-                    .optional()
+                    ).query { rs, _ ->
+                        OutboxRow(rs.getObject("id", UUID::class.java), rs.getString("topic"), rs.getString("key"), rs.getString("payload"))
+                    }.optional()
             row
-                .map { (sequence, key, payload) ->
-                    val record = ProducerRecord(RECORD_TOPIC, key, payload)
+                .map {
+                    val record = ProducerRecord(it.topic, it.key, it.payload)
                     record.headers().add(RecordHeader("content-type", "application/cloudevents+json; charset=UTF-8".toByteArray()))
                     kafka.send(record).get(ACK_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-                    jdbc.sql("update record_outbox set published_at = now() where sequence = ?").param(sequence).update()
+                    jdbc.sql("update outbox_event set published_at = now() where id = ?").param(it.id).update()
                     true
                 }.orElse(false)
         } == true
+
+    private data class OutboxRow(
+        val id: UUID,
+        val topic: String,
+        val key: String,
+        val payload: String,
+    )
 }

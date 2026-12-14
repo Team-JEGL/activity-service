@@ -197,7 +197,7 @@ class JdbcActivityStore(
 
     override fun visibleRecords(
         ownerId: UUID,
-        viewerId: UUID,
+        visibilities: Set<Visibility>,
         cursor: Cursor?,
         limit: Int,
     ): List<PublicRecord> {
@@ -207,20 +207,15 @@ class JdbcActivityStore(
                 .sql(
                     """
                     select $RECORD_COLUMNS from viewing_record r $LATEST_VERIFICATION
-                    where r.user_id = :owner and r.visibility = 'PUBLIC' $after
+                    where r.user_id = :owner and r.visibility in (:visibilities) $after
                       and exists (
                         select 1 from content_reference c
                         where c.content_id = r.content_id and c.review_status = 'APPROVED' and c.visibility = 'PUBLIC'
                       )
-                      and not exists (
-                        select 1 from social_block_reference b
-                        where b.active and ((b.blocker_id = :owner and b.blocked_id = :viewer)
-                           or (b.blocker_id = :viewer and b.blocked_id = :owner))
-                      )
                     order by r.viewed_on desc, r.id desc limit :limit
                     """.trimIndent(),
                 ).param("owner", ownerId)
-                .param("viewer", viewerId)
+                .param("visibilities", visibilities.map { it.name })
                 .param("limit", limit)
         cursor?.let { spec.param("on", it.viewedOn).param("cursor", it.recordId) }
         return spec.query { rs, _ -> PublicRecord(record(rs), verification(rs)) }.list()
@@ -233,8 +228,8 @@ class JdbcActivityStore(
         val payload = json.writeValueAsString(event.envelope)
         envelopes.validate(payload)
         jdbc
-            .sql("insert into record_outbox (event_id, record_id, payload, created_at) values (?, ?, cast(? as jsonb), ?)")
-            .params(event.eventId, event.recordId, payload, Timestamp.from(createdAt))
+            .sql("insert into outbox_event (id, topic, key, payload, created_at) values (?, ?, ?, cast(? as jsonb), ?)")
+            .params(event.eventId, event.topic, event.key, payload, Timestamp.from(createdAt))
             .update()
     }
 

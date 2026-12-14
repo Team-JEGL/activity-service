@@ -2,16 +2,12 @@ package com.github.teamjegl.activity.domain
 
 import java.time.Instant
 import java.time.LocalDate
-import java.time.ZoneOffset
 import java.util.UUID
 
 private const val MAX_TIMESTAMP = 0xFFFF_FFFF_FFFFL
 private const val VERSION_BITS = 0x7000L
 private const val RANDOM_MASK = 0x0FFFL
 private val uuidPattern = Regex("[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
-
-/** The latest civil date anywhere on earth. A viewing date after it is in the future for every user. */
-val LATEST_OFFSET: ZoneOffset = ZoneOffset.ofHours(14)
 
 fun isUuid7(value: String): Boolean = uuidPattern.matches(value)
 
@@ -111,3 +107,13 @@ data class ContentReference(
 ) {
     val approved: Boolean get() = reviewStatus == ReviewStatus.APPROVED
 }
+
+/**
+ * Relation between a record owner and a viewer, read from social-service (the owner of follow and block data).
+ * activity-service keeps no copy of it.
+ */
+data class Relation(
+    val ownerBlockedViewer: Boolean,
+    val viewerBlockedOwner: Boolean,
+    val viewerFollowsOwner: Boolean,
+)

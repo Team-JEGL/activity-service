@@ -9,6 +9,7 @@ import com.github.teamjegl.activity.application.Cursor
 import com.github.teamjegl.activity.application.OutboxEvent
 import com.github.teamjegl.activity.application.PublicRecord
 import com.github.teamjegl.activity.application.RecordEvents
+import com.github.teamjegl.activity.application.UnavailableRelationships
 import com.github.teamjegl.activity.domain.Correction
 import com.github.teamjegl.activity.domain.Platform
 import com.github.teamjegl.activity.domain.PrincipalRef
@@ -120,12 +121,20 @@ class ContractTest {
     }
 
     @Test
-    fun `future dates are rejected using the latest civil date on earth`() {
-        val clock = Clock.fixed(Instant.parse("2026-12-14T11:00:00Z"), ZoneOffset.UTC)
-        val service = ActivityService(NoStore, clock)
-        // 11:00 UTC is already 2026-12-15 at UTC+14, so that date is allowed; the next one is not.
-        assertThatThrownBy { service.record(command(LocalDate.parse("2026-12-16"))) }.isInstanceOf(IllegalArgumentException::class.java)
-        assertThatThrownBy { service.record(command(LocalDate.parse("2026-12-15"))) }.isInstanceOf(ActivityFailure::class.java)
+    fun `other viewers get nothing while the social relation is unknown`() {
+        val service = ActivityService(NoStore, UnavailableRelationships, Clock.fixed(now, ZoneOffset.UTC))
+        assertThat(service.visible(record.userId, uuid7(now), null, 20).items).isEmpty()
+        assertThatThrownBy { service.visible(record.userId, uuid7(now), null, 0) }.isInstanceOf(IllegalArgumentException::class.java)
+        assertThatThrownBy { service.record(command(record.viewedOn)) }.isInstanceOf(ActivityFailure::class.java)
+    }
+
+    @Test
+    fun `every event carries a correlationid and the common outbox key`() {
+        val eventId = uuid7(now)
+        val outbox = RecordEvents.outbox(eventId, record.recordId, RecordEvents.created(eventId, record, verification))
+        assertThat(outbox.topic).isEqualTo("activity.record.events")
+        assertThat(outbox.key).isEqualTo(record.recordId.toString())
+        assertThat(outbox.envelope["correlationid"]).isEqualTo(eventId.toString())
     }
 
     private fun command(date: LocalDate) = RecordViewing(record.userId, record.contentId, date, Visibility.PRIVATE, Platform.WEB)
@@ -163,7 +172,7 @@ class ContractTest {
 
         override fun visibleRecords(
             ownerId: UUID,
-            viewerId: UUID,
+            visibilities: Set<Visibility>,
             cursor: Cursor?,
             limit: Int,
         ): List<PublicRecord> = emptyList()
