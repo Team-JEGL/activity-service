@@ -37,6 +37,19 @@ jobs:
           java-version: '25'
       - name: Publish common-contracts 1.4.0 to mavenLocal
         working-directory: platform-common
-        run: ./gradlew --no-daemon :common-contracts:publishToMavenLocal
+        shell: bash
+        # Bounded retry for transient Maven Central / plugin portal failures (429, CDN 404). At most 3 attempts.
+        run: |
+          set -uo pipefail
+          for attempt in 1 2 3; do
+            if ./gradlew --no-daemon --refresh-dependencies :common-contracts:publishToMavenLocal; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "publishToMavenLocal failed (attempt $attempt/3); retrying in $((attempt * 30))s"
+              sleep $((attempt * 30))
+            fi
+          done
+          exit 1
       - name: Build, test and verify coverage
         run: ./gradlew --no-daemon --continue build koverVerify
