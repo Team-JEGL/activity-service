@@ -1,0 +1,55 @@
+name: Activity CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: activity-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build, test and quality
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      # common-contracts 1.4.0 (CloudEvent envelope) is consumed from mavenLocal, published from the
+      # platform-common tag common-contracts/v1.4.0. The commit is pinned so a moved tag cannot change the contract.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: Team-JEGL/platform-common
+          ref: c57be1be98cd7e0ee6059b7423e9af01b24cbd69 # common-contracts/v1.4.0
+          path: platform-common
+          persist-credentials: false
+      - uses: gradle/actions/wrapper-validation@0723195856401067f7a2779048b490ace7a47d7c # v5.0.2
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Publish common-contracts 1.4.0 to mavenLocal
+        working-directory: platform-common
+        shell: bash
+        # Bounded retry for transient Maven Central / plugin portal failures (429, CDN 404). At most 3 attempts.
+        run: |
+          set -uo pipefail
+          for attempt in 1 2 3; do
+            if ./gradlew --no-daemon --refresh-dependencies :common-contracts:publishToMavenLocal; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "publishToMavenLocal failed (attempt $attempt/3); retrying in $((attempt * 30))s"
+              sleep $((attempt * 30))
+            fi
+          done
+          exit 1
+      - name: Build, test and verify coverage
+        run: ./gradlew --no-daemon --continue build koverVerify

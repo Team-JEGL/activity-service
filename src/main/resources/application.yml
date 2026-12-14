@@ -1,0 +1,40 @@
+spring:
+  application:
+    name: activity-service
+  mvc:
+    formcontent:
+      filter:
+        enabled: false
+  datasource:
+    url: ${ACTIVITY_DB_URL}
+    username: ${ACTIVITY_DB_USER}
+    password: ${ACTIVITY_DB_PASSWORD}
+  kafka:
+    bootstrap-servers: ${ACTIVITY_KAFKA_BOOTSTRAP_SERVERS}
+    consumer:
+      group-id: activity-service
+      auto-offset-reset: earliest
+      enable-auto-commit: false
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      properties:
+        isolation.level: read_committed
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+      acks: all
+      properties:
+        enable.idempotence: true
+        delivery.timeout.ms: 10000
+        request.timeout.ms: 5000
+        max.block.ms: 5000
+
+activity:
+  # Not registered in auth-service scopes.yaml yet. Blank values keep the API closed.
+  auth:
+    audience: ${ACTIVITY_AUTH_AUDIENCE:}
+    read-scope: ${ACTIVITY_AUTH_READ_SCOPE:}
+    write-scope: ${ACTIVITY_AUTH_WRITE_SCOPE:}
+  jwt:
+    issuer: ${ACTIVITY_JWT_ISSUER}
+    jwks: ${ACTIVITY_JWT_JWKS_URI}
