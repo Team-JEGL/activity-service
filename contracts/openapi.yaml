@@ -1,0 +1,149 @@
+openapi: 3.1.0
+info:
+  title: activity-service — content viewing records (E2-01 first cut)
+  version: 0.1.0
+  description: |
+    Content viewing records and their verification (D-V41-30~32). One ingestion API for every client:
+    Web (through web-bff) and Project-B desktop send the same request; `platform` is provenance only.
+    The owner is always the token subject. The first cut creates only `SELF_REPORTED` verification status and level.
+    Presence / connection time / estimated activity time are NOT part of this API (PB-D-05/06, ai-team #48 pending).
+    Scopes `activity.record:read` / `activity.record:write` are proposed; auth-service registration is pending.
+servers:
+  - url: /api/v1
+security:
+  - bearer: []
+paths:
+  /viewing-records:
+    post:
+      summary: Record a content viewing (idempotent per user, content and date)
+      description: |
+        Same (user, content, viewedOn) returns the existing record with 200 (D-V41-32), whatever the platform or
+        visibility in the repeated request. A different date creates a new round. The content must be APPROVED in
+        the local read model maintained from `content.catalog.events`.
+      security: [{ bearer: [activity.record:write] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RecordViewingRequest' }
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/OwnRecord' } } } }
+        '200': { description: Existing record for the same day, content: { application/json: { schema: { $ref: '#/components/schemas/OwnRecord' } } } }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '422': { description: CONTENT_NOT_APPROVED, content: { application/problem+json: {} } }
+    get:
+      summary: List own records, newest viewing date first
+      security: [{ bearer: [activity.record:read] }]
+      parameters:
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
+      responses:
+        '200': { description: Page, content: { application/json: { schema: { $ref: '#/components/schemas/OwnPage' } } } }
+  /viewing-records/{recordId}:
+    get:
+      summary: Own record with verification and correction history
+      security: [{ bearer: [activity.record:read] }]
+      parameters: [{ $ref: '#/components/parameters/RecordId' }]
+      responses:
+        '200': { description: Record, content: { application/json: { schema: { $ref: '#/components/schemas/OwnRecord' } } } }
+        '404': { description: RECORD_NOT_FOUND (also for records of other users), content: { application/problem+json: {} } }
+  /viewing-records/{recordId}/corrections:
+    post:
+      summary: Correct the viewing date (history preserved, emits activity.record.corrected.v1)
+      security: [{ bearer: [activity.record:write] }]
+      parameters: [{ $ref: '#/components/parameters/RecordId' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [viewedOn, expectedVersion]
+              properties:
+                viewedOn: { type: string, format: date }
+                expectedVersion: { type: integer, minimum: 1 }
+      responses:
+        '200': { description: Corrected, content: { application/json: { schema: { $ref: '#/components/schemas/OwnRecord' } } } }
+        '404': { description: RECORD_NOT_FOUND, content: { application/problem+json: {} } }
+        '409': { description: RECORD_DATE_TAKEN or RECORD_VERSION_CONFLICT, content: { application/problem+json: {} } }
+  /users/{userId}/viewing-records:
+    get:
+      summary: Another user's visible records
+      description: |
+        Only PUBLIC records of content that is APPROVED and PUBLIC, and only when no active social block exists in
+        either direction (local read model of social.relationship block events). FOLLOWERS records are not shown yet.
+      security: [{ bearer: [activity.record:read] }]
+      parameters:
+        - { name: userId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
+      responses:
+        '200': { description: Page, content: { application/json: { schema: { $ref: '#/components/schemas/PublicPage' } } } }
+components:
+  securitySchemes:
+    bearer: { type: http, scheme: bearer, bearerFormat: JWT }
+  parameters:
+    RecordId: { name: recordId, in: path, required: true, schema: { type: string, format: uuid } }
+  responses:
+    Problem:
+      description: Problem details (platform-common problem-details)
+      content: { application/problem+json: {} }
+  schemas:
+    RecordViewingRequest:
+      type: object
+      required: [contentId, viewedOn, platform]
+      properties:
+        contentId: { type: string, format: uuid }
+        viewedOn: { type: string, format: date, description: Must not be after the current date at UTC+14 }
+        platform: { enum: [WEB, PROJECT_B] }
+        visibility: { enum: [PRIVATE, FOLLOWERS, PUBLIC], default: PRIVATE }
+    Verification:
+      type: object
+      properties:
+        status: { enum: [SELF_REPORTED, PENDING, VERIFIED, NOT_VERIFIED, REVIEW_REQUIRED, INVALIDATED] }
+        level: { enum: [SELF_REPORTED, EVIDENCE_ATTACHED, PEER_CONFIRMED, EXTERNAL_VERIFIED] }
+        decidedAt: { type: string, format: date-time }
+    OwnRecord:
+      type: object
+      properties:
+        recordId: { type: string, format: uuid }
+        userId: { type: string, format: uuid }
+        contentId: { type: string, format: uuid }
+        viewedOn: { type: string, format: date }
+        round: { type: integer, description: 1-based order of this viewing among the user's records of the content }
+        visibility: { enum: [PRIVATE, FOLLOWERS, PUBLIC] }
+        platform: { enum: [WEB, PROJECT_B] }
+        version: { type: integer }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        verification: { $ref: '#/components/schemas/Verification' }
+        corrections:
+          type: array
+          items:
+            type: object
+            properties:
+              correctionId: { type: string, format: uuid }
+              recordVersion: { type: integer }
+              previousViewedOn: { type: string, format: date }
+              viewedOn: { type: string, format: date }
+              correctedAt: { type: string, format: date-time }
+    PublicRecord:
+      type: object
+      properties:
+        recordId: { type: string, format: uuid }
+        userId: { type: string, format: uuid }
+        contentId: { type: string, format: uuid }
+        viewedOn: { type: string, format: date }
+        verification: { $ref: '#/components/schemas/Verification' }
+    OwnPage:
+      type: object
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/OwnRecord' } }
+        nextCursor: { type: [string, 'null'] }
+    PublicPage:
+      type: object
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/PublicRecord' } }
+        nextCursor: { type: [string, 'null'] }
