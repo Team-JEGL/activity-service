@@ -4,10 +4,12 @@ import com.github.teamjegl.activity.adapter.EnvelopeValidator
 import com.github.teamjegl.activity.adapter.JdbcActivityStore
 import com.github.teamjegl.activity.adapter.RecordRelay
 import com.github.teamjegl.activity.adapter.ReferenceConsumers
+import com.github.teamjegl.activity.adapter.SocialRelationships
+import com.github.teamjegl.activity.adapter.SocialSettings
 import com.github.teamjegl.activity.application.ActivityService
 import com.github.teamjegl.activity.application.ActivityStore
 import com.github.teamjegl.activity.application.RelationshipPort
-import com.github.teamjegl.activity.application.UnavailableRelationships
+import org.springframework.beans.factory.annotation.Value
 import org.springframework.boot.autoconfigure.SpringBootApplication
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty
 import org.springframework.boot.runApplication
@@ -18,6 +20,7 @@ import org.springframework.scheduling.annotation.EnableScheduling
 import org.springframework.transaction.support.TransactionTemplate
 import tools.jackson.databind.ObjectMapper
 import java.time.Clock
+import java.time.Duration
 
 @SpringBootApplication(proxyBeanMethods = false)
 @EnableScheduling
@@ -36,9 +39,16 @@ class ActivityApplication {
     @Bean
     fun clock(): Clock = Clock.systemUTC()
 
-    /** Fail-closed until the social-service internal batch relation API (social.relationship:read) is available. */
     @Bean
-    fun relationships(): RelationshipPort = UnavailableRelationships
+    fun relationships(
+        @Value("\${activity.social.base-url:}") baseUrl: String,
+        @Value("\${activity.social.token-url:}") tokenUrl: String,
+        @Value("\${activity.social.client-id:svc-activity}") clientId: String,
+        @Value("\${activity.social.client-secret:}") clientSecret: String,
+        @Value("\${activity.social.timeout-ms:500}") timeoutMs: Long,
+        clock: Clock,
+    ): RelationshipPort =
+        SocialRelationships(SocialSettings(baseUrl, tokenUrl, clientId, clientSecret, Duration.ofMillis(timeoutMs)), clock)
 
     @Bean
     fun activityService(

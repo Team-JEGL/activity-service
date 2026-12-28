@@ -17,12 +17,16 @@ const val ACTIVITY_TYPE_CONTENT_VIEWING = "CONTENT_VIEWING"
  * Only the record-level facts are published. Presence/usage time is never sent on this topic.
  */
 object RecordEvents {
-    /** Outbox row for the common outbox_event table: topic activity.record.events, key = recordId = partitionkey. */
+    /**
+     * Outbox row for the common outbox_event table: topic activity.record.events, key = recordId = partitionkey.
+     * [sequence] is the record version the event produced, which orders the events of the record.
+     */
     fun outbox(
         eventId: UUID,
         recordId: UUID,
+        sequence: Int,
         envelope: Map<String, Any>,
-    ): OutboxEvent = OutboxEvent(eventId, RECORD_TOPIC, recordId.toString(), envelope)
+    ): OutboxEvent = OutboxEvent(eventId, RECORD_TOPIC, recordId.toString(), sequence, envelope)
 
     fun created(
         eventId: UUID,

@@ -6,7 +6,7 @@
 --   * challenge progress: owned by challenge-service, consumed from activity.record.events, NOT stored here
 -- Tables suffixed _reference are local read models of data owned by other services (content-service).
 -- activity-service is not their source of truth and never writes them except from the owner's events.
--- Follow and block relations are NOT copied: they are read from social-service (internal batch API, pending).
+-- Follow and block relations are NOT copied: they are read from social-service (internal batch lookup).
 
 create table content_reference (
     content_id uuid primary key,
@@ -62,15 +62,17 @@ create table activity_verification (
 
 create index activity_verification_record on activity_verification (record_id, created_at desc, id desc);
 
--- Common outbox shape for new services (EVENT_CONTRACT_PLAN section 3).
+-- Common outbox shape for new services (EVENT_CONTRACT_PLAN section 3) plus the per-record publication order: sequence is the
+-- record version written in the same transaction, because created_at and id cannot order events of the same millisecond.
 create table outbox_event (
     id uuid primary key,
     topic text not null,
     key text not null,
+    sequence integer not null check (sequence > 0),
     payload jsonb not null,
     created_at timestamptz not null,
-    published_at timestamptz
+    published_at timestamptz,
+    constraint outbox_event_order unique (topic, key, sequence)
 );
 
 create index outbox_event_pending on outbox_event (created_at, id) where published_at is null;
-create index outbox_event_key_pending on outbox_event (key, created_at, id) where published_at is null;

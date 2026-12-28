@@ -65,32 +65,27 @@ data class PublicRecord(
     val verification: Verification,
 )
 
-/** Outbox event already wrapped in the platform-common 1.4.0 CloudEvent envelope. id = CloudEvent id. */
+/**
+ * Outbox event already wrapped in the platform-common 1.4.0 CloudEvent envelope. id = CloudEvent id. Events of one key are
+ * published in [sequence] order; timestamps and ids cannot order changes made within the same millisecond.
+ */
 data class OutboxEvent(
     val eventId: UUID,
     val topic: String,
     val key: String,
+    val sequence: Int,
     val envelope: Map<String, Any>,
 )
 
 /**
- * Follow and block relations owned by social-service. To be backed by the social internal batch API
- * (scope social.relationship:read, contract in progress). Returns null while the relation cannot be determined;
- * callers must then fail closed.
+ * Follow and block relations owned by social-service (internal batch lookup, D-V41-50). Returns null when the relation
+ * cannot be determined; callers must then fail closed.
  */
 fun interface RelationshipPort {
     fun relation(
         ownerId: UUID,
         viewerId: UUID,
     ): Relation?
-}
-
-/** Default until the social batch API exists: the relation is unknown, so nothing is shared with other users. */
-object UnavailableRelationships : RelationshipPort {
-    override fun relation(
-        ownerId: UUID,
-        viewerId: UUID,
-    ): Relation? = null
 }
 
 interface ActivityStore {
@@ -172,7 +167,7 @@ class ActivityService(
                 createdAt = now,
             )
         val eventId = uuid7(now)
-        val event = RecordEvents.outbox(eventId, record.recordId, RecordEvents.created(eventId, record, verification))
+        val event = RecordEvents.outbox(eventId, record.recordId, record.version, RecordEvents.created(eventId, record, verification))
         if (store.create(record, verification, event)) return Recorded(store.view(record.recordId), created = true)
         // A concurrent request with the same (user, content, date) key won the insert; return its record.
         val winner = store.findDaily(command.userId, command.contentId, command.viewedOn) ?: error("Daily record vanished")
@@ -198,7 +193,7 @@ class ActivityService(
         store.correct(
             record,
             correction,
-            RecordEvents.outbox(eventId, record.recordId, RecordEvents.corrected(eventId, record, correction)),
+            RecordEvents.outbox(eventId, record.recordId, correction.recordVersion, RecordEvents.corrected(eventId, record, correction)),
         )
         return store.view(record.recordId)
     }
@@ -237,8 +232,8 @@ class ActivityService(
     ): ViewingRecord = store.findRecord(recordId)?.takeIf { it.userId == userId } ?: throw ActivityFailure(Failure.RECORD_NOT_FOUND)
 
     /**
-     * D-V41-32 visibility for another viewer. Fails closed: an unknown relation (social API not available) or a block
-     * in either direction shares nothing; FOLLOWERS needs a confirmed follow.
+     * D-V41-32 visibility for another viewer. Fails closed (D-V41-50): an unknown relation (social lookup failed)
+     * or a block in either direction shares nothing, not even PUBLIC; FOLLOWERS needs a confirmed follow.
      */
     private fun visibilities(
         ownerId: UUID,
@@ -247,7 +242,7 @@ class ActivityService(
         if (ownerId == viewerId) return Visibility.entries.toSet()
         val relation = relationships.relation(ownerId, viewerId)
         return when {
-            relation == null || relation.ownerBlockedViewer || relation.viewerBlockedOwner -> emptySet()
+            relation == null || relation.blocked -> emptySet()
             relation.viewerFollowsOwner -> setOf(Visibility.PUBLIC, Visibility.FOLLOWERS)
             else -> setOf(Visibility.PUBLIC)
         }

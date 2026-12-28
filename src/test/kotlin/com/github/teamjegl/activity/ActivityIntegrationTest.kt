@@ -2,20 +2,13 @@ package com.github.teamjegl.activity
 
 import com.github.teamjegl.activity.adapter.CONTENT_TOPIC
 import com.github.teamjegl.activity.adapter.RecordRelay
+import com.github.teamjegl.activity.application.ActivityService
+import com.github.teamjegl.activity.application.ActivityStore
 import com.github.teamjegl.activity.application.RECORD_TOPIC
-import com.github.teamjegl.activity.application.RelationshipPort
-import com.github.teamjegl.activity.domain.Relation
-import com.github.teamjegl.activity.domain.uuid7
-import com.nimbusds.jose.JOSEObjectType
-import com.nimbusds.jose.JWSAlgorithm
-import com.nimbusds.jose.JWSHeader
-import com.nimbusds.jose.JWSObject
-import com.nimbusds.jose.Payload
-import com.nimbusds.jose.crypto.RSASSASigner
-import com.nimbusds.jose.jwk.JWKSet
-import com.nimbusds.jose.jwk.gen.RSAKeyGenerator
-import com.nimbusds.jwt.JWTClaimsSet
-import com.sun.net.httpserver.HttpServer
+import com.github.teamjegl.activity.domain.CorrectViewing
+import com.github.teamjegl.activity.domain.Platform
+import com.github.teamjegl.activity.domain.RecordViewing
+import com.github.teamjegl.activity.domain.Visibility
 import org.apache.kafka.clients.consumer.KafkaConsumer
 import org.apache.kafka.clients.producer.ProducerRecord
 import org.apache.kafka.common.serialization.StringDeserializer
@@ -28,11 +21,7 @@ import org.mockito.Mockito.mock
 import org.mockito.Mockito.`when`
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
-import org.springframework.boot.test.context.TestConfiguration
 import org.springframework.boot.test.web.server.LocalServerPort
-import org.springframework.context.annotation.Bean
-import org.springframework.context.annotation.Import
-import org.springframework.context.annotation.Primary
 import org.springframework.jdbc.core.simple.JdbcClient
 import org.springframework.kafka.core.KafkaTemplate
 import org.springframework.kafka.support.SendResult
@@ -44,42 +33,22 @@ import org.testcontainers.postgresql.PostgreSQLContainer
 import org.testcontainers.utility.DockerImageName
 import tools.jackson.databind.JsonNode
 import tools.jackson.databind.ObjectMapper
-import java.net.InetSocketAddress
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
+import java.time.Clock
 import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneOffset
-import java.util.Date
 import java.util.UUID
 import java.util.concurrent.Callable
 import java.util.concurrent.CompletableFuture
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
-/** Test double for the social-service relation API. Unknown pairs stay null, as in production (fail-closed). */
-object FakeRelationships : RelationshipPort {
-    val relations = ConcurrentHashMap<Pair<UUID, UUID>, Relation>()
-
-    override fun relation(
-        ownerId: UUID,
-        viewerId: UUID,
-    ): Relation? = relations[ownerId to viewerId]
-}
-
-@TestConfiguration(proxyBeanMethods = false)
-class FakeRelationshipConfig {
-    @Bean
-    @Primary
-    fun fakeRelationships(): RelationshipPort = FakeRelationships
-}
-
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
-@Import(FakeRelationshipConfig::class)
 class ActivityIntegrationTest {
     @LocalServerPort
     private var port: Int = 0
@@ -95,6 +64,12 @@ class ActivityIntegrationTest {
 
     @Autowired
     private lateinit var json: ObjectMapper
+
+    @Autowired
+    private lateinit var store: ActivityStore
+
+    @Autowired
+    private lateinit var service: ActivityService
 
     private val today: LocalDate = LocalDate.now(ZoneOffset.UTC)
 
@@ -238,6 +213,36 @@ class ActivityIntegrationTest {
     }
 
     @Test
+    fun `an uncommitted creation makes the overlapping correction fail`() {
+        val user = id()
+        val content = approvedContent()
+        val target = today.minusDays(10)
+        val existing = recordId(request("POST", "/viewing-records", token(user), body(content, today, "WEB")))
+        val correct =
+            whileUncommitted({ service.record(RecordViewing(user, content, target, Visibility.PRIVATE, Platform.WEB)) }) {
+                request("POST", "/viewing-records/$existing/corrections", token(user), correction(target, 1))
+            }
+        assertThat(correct.statusCode()).isEqualTo(409)
+        assertThat(correct.body()).contains("RECORD_DATE_TAKEN")
+        assertThat(count("select count(*) from viewing_record where user_id = ? and viewed_on = ?", user, target)).isEqualTo(1)
+    }
+
+    @Test
+    fun `an uncommitted correction makes the overlapping creation return the corrected record`() {
+        val user = id()
+        val content = approvedContent()
+        val target = today.minusDays(10)
+        val existing = recordId(request("POST", "/viewing-records", token(user), body(content, today, "WEB")))
+        val create =
+            whileUncommitted({ service.correct(CorrectViewing(user, existing, target, 1)) }) {
+                request("POST", "/viewing-records", token(user), body(content, target, "WEB"))
+            }
+        assertThat(create.statusCode()).isEqualTo(200)
+        assertThat(recordId(create)).isEqualTo(existing)
+        assertThat(count("select count(*) from viewing_record where user_id = ?", user)).isEqualTo(1)
+    }
+
+    @Test
     fun `invalid input is rejected`() {
         val user = id()
         val content = approvedContent()
@@ -324,25 +329,31 @@ class ActivityIntegrationTest {
         publishContent(hiddenContent, "content.catalog.item-updated.v1", version = 2, reviewStatus = "APPROVED", visibility = "PRIVATE")
         awaitTrue { contentVisibility(hiddenContent) == "PRIVATE" }
 
-        // Unknown relation (social API unavailable): nothing is shared, FOLLOWERS stays owner-only.
-        assertThat(visibleTo(owner, viewer)).isEmpty()
         assertThat(visibleTo(owner, owner)).containsExactly(today.toString(), today.minusDays(1).toString(), today.minusDays(2).toString())
 
-        FakeRelationships.relations[owner to viewer] =
-            Relation(ownerBlockedViewer = false, viewerBlockedOwner = false, viewerFollowsOwner = false)
         assertThat(visibleTo(owner, viewer)).containsExactly(today.toString())
-        FakeRelationships.relations[owner to viewer] =
-            Relation(ownerBlockedViewer = false, viewerBlockedOwner = false, viewerFollowsOwner = true)
+        social.follows += viewer to owner
         assertThat(visibleTo(owner, viewer)).containsExactly(today.toString(), today.minusDays(2).toString())
-        FakeRelationships.relations[owner to viewer] =
-            Relation(ownerBlockedViewer = true, viewerBlockedOwner = false, viewerFollowsOwner = true)
+        social.blocks += owner to viewer
         assertThat(visibleTo(owner, viewer)).isEmpty()
-        FakeRelationships.relations[owner to viewer] =
-            Relation(ownerBlockedViewer = false, viewerBlockedOwner = true, viewerFollowsOwner = true)
+        social.blocks -= owner to viewer
+        social.blocks += viewer to owner
         assertThat(visibleTo(owner, viewer)).isEmpty()
+        social.blocks -= viewer to owner
 
-        FakeRelationships.relations[owner to viewer] =
-            Relation(ownerBlockedViewer = false, viewerBlockedOwner = false, viewerFollowsOwner = false)
+        // A failed or timed-out lookup hides PUBLIC and FOLLOWERS records; the owner is not affected.
+        val failures = listOf({ social.lookupReply = MockSocial.Reply(503, "{}") }, { social.lookupDelay = Duration.ofSeconds(8) })
+        failures.forEach { fail ->
+            fail()
+            try {
+                assertThat(visibleTo(owner, viewer)).isEmpty()
+                assertThat(visibleTo(owner, owner)).hasSize(3)
+            } finally {
+                social.recover()
+            }
+        }
+        assertThat(visibleTo(owner, viewer)).hasSize(2)
+
         val record = json.readTree(request("GET", "/users/$owner/viewing-records", token(viewer)).body()).path("items").get(0)
         assertThat(record.has("platform")).isFalse()
         assertThat(record.has("corrections")).isFalse()
@@ -403,16 +414,90 @@ class ActivityIntegrationTest {
                 .query(UUID::class.java)
                 .single()
 
-        @Suppress("UNCHECKED_CAST")
-        val failing = mock(KafkaTemplate::class.java) as KafkaTemplate<String, String>
-        `when`(failing.send(any<ProducerRecord<String, String>>()))
-            .thenReturn(CompletableFuture.failedFuture<SendResult<String, String>>(IllegalStateException("broker down")))
+        val attempted = mutableListOf<String>()
+        val failing =
+            template {
+                attempted += json.readTree(it.value()).path("id").asString()
+                CompletableFuture.failedFuture(IllegalStateException("broker down"))
+            }
         assertThatThrownBy { RecordRelay(jdbc, tx, failing).sendNext() }.hasRootCauseMessage("broker down")
+        assertThat(attempted).containsExactly(outboxId.toString())
         assertThat(count("select count(*) from outbox_event where id = ? and published_at is null", outboxId)).isEqualTo(1)
 
         drain()
         val published = consume(record.toString(), 1)
-        assertThat(published.map { it.path("id").asString() }).containsExactly(outboxId.toString())
+        assertThat(published.map { it.path("id").asString() }).containsExactlyElementsOf(attempted)
+    }
+
+    @Test
+    fun `changes of one record in the same millisecond are published in order, also when sends are retried`() {
+        drain()
+        val clock = Clock.fixed(Instant.parse("2026-12-28T00:00:00.123Z"), ZoneOffset.UTC)
+        val frozen = ActivityService(store, { _, _ -> null }, clock)
+        val content = approvedContent()
+        // Ten records, because an order taken from the random part of the ids would still be right now and then.
+        val records =
+            List(10) {
+                val user = id()
+                val command = RecordViewing(user, content, today, Visibility.PRIVATE, Platform.WEB)
+                val record =
+                    frozen
+                        .record(command)
+                        .view.record.recordId
+                frozen.correct(CorrectViewing(user, record, today.minusDays(1), 1))
+                frozen.correct(CorrectViewing(user, record, today.minusDays(2), 2))
+                record.toString()
+            }
+
+        // Every event fails on its first send and is published by the retry.
+        val attempts = mutableListOf<Pair<String, JsonNode>>()
+        val flaky =
+            template {
+                val event = json.readTree(it.value())
+                val retry = attempts.any { (_, sent) -> sent.path("id") == event.path("id") }
+                attempts += it.key() to event
+                if (retry) kafka.send(it) else CompletableFuture.failedFuture(IllegalStateException("broker down"))
+            }
+        val relay = RecordRelay(jdbc, tx, flaky)
+        repeat(records.size * 6) { runCatching { relay.sendNext() } }
+
+        assertThat(count("select count(*) from outbox_event where published_at is null")).isZero()
+        records.forEach { record ->
+            val sent = attempts.filter { it.first == record }.map { it.second }
+            assertThat(sent.map(::recordVersion)).containsExactly(1, 1, 2, 2, 3, 3)
+            assertThat(sent.map { it.path("id").asString() }.distinct()).hasSize(3)
+        }
+        assertThat(consume(records.first(), 3).map(::recordVersion)).containsExactly(1, 2, 3)
+    }
+
+    private fun recordVersion(event: JsonNode): Int =
+        if (event.path("type").asString() == "activity.record.created.v1") 1 else event.path("data").path("recordVersion").asInt()
+
+    private fun template(
+        send: (ProducerRecord<String, String>) -> CompletableFuture<SendResult<String, String>>,
+    ): KafkaTemplate<String, String> {
+        @Suppress("UNCHECKED_CAST")
+        val template = mock(KafkaTemplate::class.java) as KafkaTemplate<String, String>
+        `when`(template.send(any<ProducerRecord<String, String>>())).thenAnswer { send(it.getArgument(0)) }
+        return template
+    }
+
+    /** Runs [loser] until it waits for the locks of the still open [winner] transaction, then commits the winner. */
+    private fun <T> whileUncommitted(
+        winner: () -> Unit,
+        loser: () -> T,
+    ): T {
+        val pool = Executors.newSingleThreadExecutor()
+        return try {
+            val pending =
+                tx.execute {
+                    winner()
+                    pool.submit(Callable { loser() }).also { awaitTrue { count("select count(*) from pg_locks where not granted") > 0 } }
+                }
+            checkNotNull(pending).get(10, TimeUnit.SECONDS)
+        } finally {
+            pool.shutdownNow()
+        }
     }
 
     private fun drain() {
@@ -587,85 +672,44 @@ class ActivityIntegrationTest {
         audience: Any = listOf(AUDIENCE, "web-bff"),
         clientId: String = "web-bff",
         drop: Set<String> = emptySet(),
-    ): String {
-        val now = Instant.now()
-        val claims =
-            JWTClaimsSet
-                .Builder()
-                .issuer(ISSUER)
-                .subject(user.toString())
-                .issueTime(Date.from(now))
-                .expirationTime(Date.from(now.plusSeconds(300)))
-                .jwtID(id().toString())
-                .claim("client_id", clientId)
-                .claim("scope", scope)
-                .claim("roles", listOf("USER"))
-                .claim("sid", id().toString())
-                .claim("auth_time", now.epochSecond)
-                .claim("amr", listOf("pwd"))
-                .build()
-        val header =
-            JWSHeader
-                .Builder(JWSAlgorithm.RS256)
-                .keyID(keyPair.keyID)
-                .type(JOSEObjectType("at+jwt"))
-                .build()
-        val raw =
-            claims.toJSONObject().apply {
-                put("aud", audience)
-                drop.forEach { remove(it) }
-            }
-        return JWSObject(header, Payload(raw)).also { it.sign(RSASSASigner(keyPair)) }.serialize()
-    }
+    ): String = MockIssuer.token(user, mapOf("scope" to scope, "aud" to audience, "client_id" to clientId), drop)
 
     companion object {
-        private const val ISSUER = "https://mock-issuer.invalid"
-
-        // Test configuration values. The real audience and scopes come from auth-service registration (pending).
-        private const val AUDIENCE = "activity-service"
-        private const val READ_SCOPE = "activity.record:read"
-        private const val WRITE_SCOPE = "activity.record:write"
         private val postgres = PostgreSQLContainer(DockerImageName.parse("postgres:17.6-alpine"))
         private val broker = KafkaContainer(DockerImageName.parse("apache/kafka-native:4.1.0"))
-        private val keyPair = RSAKeyGenerator(2048).keyID("mock-test-key").generate()
         private val client = HttpClient.newHttpClient()
-        private val jwks = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        private val social = MockSocial()
 
         @JvmStatic
         @DynamicPropertySource
         fun properties(registry: DynamicPropertyRegistry) {
             postgres.start()
             broker.start()
-            jwks.createContext("/jwks") { exchange ->
-                val payload = JWKSet(keyPair.toPublicJWK()).toString().toByteArray()
-                exchange.responseHeaders.set("Content-Type", "application/json")
-                exchange.sendResponseHeaders(200, payload.size.toLong())
-                exchange.responseBody.use { it.write(payload) }
-            }
-            jwks.start()
             registry.add("spring.datasource.url", postgres::getJdbcUrl)
             registry.add("spring.datasource.username", postgres::getUsername)
             registry.add("spring.datasource.password", postgres::getPassword)
             registry.add("spring.kafka.bootstrap-servers", broker::getBootstrapServers)
             registry.add("spring.kafka.consumer.properties.metadata.max.age.ms") { "1000" }
-            registry.add("activity.jwt.issuer") { ISSUER }
-            registry.add("activity.jwt.jwks") { "http://127.0.0.1:${jwks.address.port}/jwks" }
+            registry.add("activity.jwt.issuer") { MockIssuer.ISSUER }
+            registry.add("activity.jwt.jwks") { MockIssuer.jwks }
             registry.add("activity.auth.audience") { AUDIENCE }
             registry.add("activity.auth.read-scope") { READ_SCOPE }
             registry.add("activity.auth.write-scope") { WRITE_SCOPE }
+            registry.add("activity.social.base-url") { social.baseUrl }
+            registry.add("activity.social.token-url") { social.tokenUrl }
+            registry.add("activity.social.client-secret") { social.key.toJSONString() }
+            registry.add("activity.social.timeout-ms") { 2000 }
             registry.add("activity.outbox.enabled") { false }
         }
 
         @JvmStatic
         @AfterAll
         fun stop() {
-            jwks.stop(0)
+            social.close()
             broker.stop()
             postgres.stop()
         }
-
-        private fun id(): UUID = uuid7(Instant.now())
     }
 }
 
-private fun JsonNode.nodeList(): List<JsonNode> = (0 until size()).map { get(it) }
+internal fun JsonNode.nodeList(): List<JsonNode> = (0 until size()).map { get(it) }

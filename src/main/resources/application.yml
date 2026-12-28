@@ -30,11 +30,19 @@ spring:
         max.block.ms: 5000
 
 activity:
-  # Not registered in auth-service scopes.yaml yet. Blank values keep the API closed.
+  # aud activity-service, activity.record:read and activity.record:write (D-V41-49). One blank value closes the whole API.
   auth:
     audience: ${ACTIVITY_AUTH_AUDIENCE:}
     read-scope: ${ACTIVITY_AUTH_READ_SCOPE:}
     write-scope: ${ACTIVITY_AUTH_WRITE_SCOPE:}
+  # Block and follow checks for records of other users (D-V41-50). While a value is missing those records stay hidden.
+  social:
+    base-url: ${ACTIVITY_SOCIAL_BASE_URL:}
+    token-url: ${ACTIVITY_SOCIAL_TOKEN_URL:}
+    client-id: ${ACTIVITY_SOCIAL_CLIENT_ID:svc-activity}
+    # Private RSA JWK with a kid, used to sign client assertions. It is never sent.
+    client-secret: ${ACTIVITY_SOCIAL_CLIENT_SECRET:}
+    timeout-ms: ${ACTIVITY_SOCIAL_TIMEOUT_MS:500}
   jwt:
     issuer: ${ACTIVITY_JWT_ISSUER}
     jwks: ${ACTIVITY_JWT_JWKS_URI}

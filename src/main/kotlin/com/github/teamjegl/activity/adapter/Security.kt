@@ -31,10 +31,17 @@ import java.time.Instant
 private const val CLOCK_SKEW_SECONDS = 60L
 private val log = LoggerFactory.getLogger(Security::class.java)
 
+/** AUTH_INTERFACE 4.1 role values. */
+private val ROLES = setOf("USER", "MODERATOR", "ADMIN", "SUPER_ADMIN")
+
+/** RFC 8176 section 2 authentication method values, which AUTH_INTERFACE 4.1 requires for `amr`. */
+private val AUTHENTICATION_METHODS =
+    "face fpt geo hwk iris kba mca mfa otp pin pop pwd rba retina sc sms swk tel user vbm wia".split(' ').toSet()
+
 /**
- * The activity audience and scopes are not registered in the auth-service catalog yet (scopes.yaml). They are therefore
- * configuration, not code: `activity.auth.audience`, `activity.auth.read-scope`, `activity.auth.write-scope`.
- * While a value is blank the API fails closed (no token is accepted / no request is authorized).
+ * The audience and scopes (D-V41-49) are configuration: `activity.auth.audience`, `activity.auth.read-scope`,
+ * `activity.auth.write-scope`. While any of the three is blank the whole API fails closed: no token is accepted, for
+ * reads or for writes.
  */
 @Configuration(proxyBeanMethods = false)
 class Security(
@@ -42,8 +49,10 @@ class Security(
     @Value("\${activity.auth.read-scope:}") private val readScope: String,
     @Value("\${activity.auth.write-scope:}") private val writeScope: String,
 ) {
+    private val configured = listOf(audience, readScope, writeScope).none { it.isBlank() }
+
     init {
-        if (audience.isBlank() || readScope.isBlank() || writeScope.isBlank()) {
+        if (!configured) {
             log.warn("Activity audience or scopes are not configured; the viewing record API rejects every request")
         }
     }
@@ -69,7 +78,7 @@ class Security(
                     result
                 }
 
-                audience.isBlank() || audience !in jwt.audience.orEmpty() -> {
+                !configured || audience !in jwt.audience.orEmpty() -> {
                     invalidToken()
                 }
 
@@ -144,7 +153,7 @@ class Security(
     ): String? {
         val scopes = (jwt?.claims?.get("scope") as? String).orEmpty().split(' ')
         return when {
-            scope.isBlank() || scope !in scopes -> "AUTH_INSUFFICIENT_SCOPE"
+            scope !in scopes -> "AUTH_INSUFFICIENT_SCOPE"
             jwt == null || !isUser(jwt) -> "AUTH_FORBIDDEN"
             else -> null
         }
@@ -155,14 +164,18 @@ class Security(
         jwt.subject?.let(::isUuid7) == true &&
             jwt.subject != jwt.claims["client_id"] &&
             !(jwt.claims["sid"] as? String).isNullOrBlank() &&
-            claimList(jwt, "roles").isNotEmpty() &&
-            jwt.claims.containsKey("amr") && jwt.claims["amr"] is List<*> &&
-            jwt.claims["auth_time"] != null
+            isListOf(jwt.claims["roles"], ROLES) &&
+            isListOf(jwt.claims["amr"], AUTHENTICATION_METHODS) &&
+            isPastNumericDate(jwt.claims["auth_time"])
 
-    private fun claimList(
-        jwt: Jwt,
-        name: String,
-    ): List<*> = (jwt.claims[name] as? List<*>).orEmpty()
+    private fun isListOf(
+        value: Any?,
+        allowed: Set<String>,
+    ): Boolean = value is List<*> && value.isNotEmpty() && value.all { it is String && it in allowed }
+
+    /** Whole seconds since the epoch, not later than now (within the clock skew). */
+    private fun isPastNumericDate(value: Any?): Boolean =
+        (value is Long || value is Int) && (value as Number).toLong() in 1..Instant.now().epochSecond + CLOCK_SKEW_SECONDS
 
     private fun invalidToken(): OAuth2TokenValidatorResult =
         OAuth2TokenValidatorResult.failure(OAuth2Error("invalid_token", "Token claims are invalid", null))

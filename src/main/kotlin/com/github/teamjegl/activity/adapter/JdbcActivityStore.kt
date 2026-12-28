@@ -228,8 +228,8 @@ class JdbcActivityStore(
         val payload = json.writeValueAsString(event.envelope)
         envelopes.validate(payload)
         jdbc
-            .sql("insert into outbox_event (id, topic, key, payload, created_at) values (?, ?, ?, cast(? as jsonb), ?)")
-            .params(event.eventId, event.topic, event.key, payload, Timestamp.from(createdAt))
+            .sql("insert into outbox_event (id, topic, key, sequence, payload, created_at) values (?, ?, ?, ?, cast(? as jsonb), ?)")
+            .params(event.eventId, event.topic, event.key, event.sequence, payload, Timestamp.from(createdAt))
             .update()
     }
 

@@ -7,9 +7,9 @@ info:
     Web (through web-bff) and Project-B desktop send the same request; `platform` is provenance only.
     The owner is always the token subject. The first cut creates only `SELF_REPORTED` verification status and level.
     Presence / connection time / estimated activity time are NOT part of this API (PB-D-05/06, ai-team #48 pending).
-    The activity audience and scopes are NOT registered in auth-service yet. The service reads them from configuration
-    (`activity.auth.audience`, `activity.auth.read-scope`, `activity.auth.write-scope`) and rejects every request while
-    they are unset. The names below (`activity.record:read`, `activity.record:write`) are the requested registration.
+    User tokens need `aud` activity-service and `activity.record:read` or `activity.record:write` (D-V41-49). The service
+    reads the three values from configuration (`activity.auth.audience`, `activity.auth.read-scope`,
+    `activity.auth.write-scope`) and rejects every request, reads and writes alike, while any one of them is unset.
 servers:
   - url: /api/v1
 security:
@@ -74,10 +74,12 @@ paths:
     get:
       summary: Another user's visible records
       description: |
-        D-V41-32 visibility with social block in both directions, read from social-service (internal batch API with
-        scope social.relationship:read, contract in progress). Until that API exists the relation is unknown and the
-        list is empty for every viewer other than the owner (fail-closed); FOLLOWERS records are therefore visible only
-        to their owner. Content must be APPROVED and PUBLIC.
+        D-V41-32 visibility with social blocks in both directions (D-V41-50). activity-service calls the social-service
+        internal batch lookup `POST /api/v1/internal/relationships/lookup` as `svc-activity` with a client_credentials
+        token (`aud` social-service, scope `social.relationship.internal:read`); the user's token is not forwarded.
+        PUBLIC records are listed when neither user blocks the other, FOLLOWERS records only when the viewer also follows
+        the owner. If the lookup fails, the list is empty for every viewer other than the owner, PUBLIC records included.
+        The response does not tell why records are hidden. Content must be APPROVED and PUBLIC.
       security: [{ bearer: [activity.record:read] }]
       parameters:
         - { name: userId, in: path, required: true, schema: { type: string, format: uuid } }

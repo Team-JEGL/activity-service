@@ -110,10 +110,9 @@ data class ContentReference(
 
 /**
  * Relation between a record owner and a viewer, read from social-service (the owner of follow and block data).
- * activity-service keeps no copy of it.
+ * activity-service keeps no copy of it. [blocked] is true for a block in either direction; social-service does not tell which.
  */
 data class Relation(
-    val ownerBlockedViewer: Boolean,
-    val viewerBlockedOwner: Boolean,
+    val blocked: Boolean,
     val viewerFollowsOwner: Boolean,
 )

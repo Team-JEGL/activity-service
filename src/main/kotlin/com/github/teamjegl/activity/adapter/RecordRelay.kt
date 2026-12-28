@@ -13,7 +13,8 @@ private const val ACK_TIMEOUT_SECONDS = 10L
 
 /**
  * Relay for the common `outbox_event` table. At-least-once: a row is marked published only after the broker ACK, so a
- * failed or timed-out send is retried later with the same CloudEvent id. Events of one key are sent in creation order.
+ * failed or timed-out send is retried later with the same CloudEvent id. Events of one
+ * key are sent in `sequence` order, whatever their timestamps: a later event waits until the earlier ones are published.
  */
 class RecordRelay(
     private val jdbc: JdbcClient,
@@ -30,8 +31,8 @@ class RecordRelay(
                         select id, topic, key, payload::text as payload from outbox_event pending
                         where published_at is null and not exists (
                             select 1 from outbox_event earlier
-                            where earlier.key = pending.key and earlier.published_at is null
-                                and (earlier.created_at, earlier.id) < (pending.created_at, pending.id)
+                            where earlier.topic = pending.topic and earlier.key = pending.key
+                                and earlier.sequence < pending.sequence and earlier.published_at is null
                         )
                         order by created_at, id limit 1 for update skip locked
                         """.trimIndent(),
