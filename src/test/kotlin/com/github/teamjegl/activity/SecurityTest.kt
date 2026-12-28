@@ -102,6 +102,22 @@ class SecurityTest {
     }
 
     @Test
+    fun `a token without a valid iat is rejected even when it expires within the clock skew`() {
+        val mvc = mvc(complete)
+        val now = Instant.now().epochSecond
+        val expiring = mapOf("exp" to now + 30)
+        assertThat(read(mvc, MockIssuer.token(override = expiring)).status).isEqualTo(200)
+        assertThat(write(mvc, MockIssuer.token(override = expiring)).status).isEqualTo(422)
+
+        val missing = MockIssuer.token(override = expiring, drop = setOf("iat"))
+        val malformed = listOf(null, "$now", true, 0, -1, now + 3600).map { MockIssuer.token(override = expiring + ("iat" to it)) }
+        (listOf(missing) + malformed).forEachIndexed { index, token ->
+            assertThat(read(mvc, token).status).describedAs("read, case $index").isEqualTo(401)
+            assertThat(write(mvc, token).status).describedAs("write, case $index").isEqualTo(401)
+        }
+    }
+
+    @Test
     fun `every role, several methods and an older login are accepted`() {
         val mvc = mvc(complete)
         val claims =

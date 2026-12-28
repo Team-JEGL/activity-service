@@ -1,6 +1,7 @@
 package com.github.teamjegl.activity.adapter
 
 import com.github.teamjegl.activity.domain.isUuid7
+import com.nimbusds.jwt.SignedJWT
 import jakarta.servlet.http.HttpServletRequest
 import jakarta.servlet.http.HttpServletResponse
 import org.slf4j.LoggerFactory
@@ -82,7 +83,7 @@ class Security(
                     invalidToken()
                 }
 
-                jwt.expiresAt == null || jwt.issuedAt?.let { it <= Instant.now().plusSeconds(CLOCK_SKEW_SECONDS) } != true -> {
+                jwt.expiresAt == null || !isPastNumericDate(originalIssuedAt(jwt)) -> {
                     invalidToken()
                 }
 
@@ -167,6 +168,9 @@ class Security(
             isListOf(jwt.claims["roles"], ROLES) &&
             isListOf(jwt.claims["amr"], AUTHENTICATION_METHODS) &&
             isPastNumericDate(jwt.claims["auth_time"])
+
+    /** `iat` as signed. When it is missing, Spring fills [Jwt.getIssuedAt] with a value derived from `exp`. */
+    private fun originalIssuedAt(jwt: Jwt): Any? = SignedJWT.parse(jwt.tokenValue).payload.toJSONObject()["iat"]
 
     private fun isListOf(
         value: Any?,
