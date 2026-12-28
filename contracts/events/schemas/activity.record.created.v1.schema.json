@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:team-jegl:contracts:activity-service:event:activity.record.created.v1",
+  "title": "activity.record.created.v1 data",
+  "description": "A content viewing record was created (E2-01 first cut, D-V41-30~32). Envelope: platform-common common-contracts 1.4.0. Kafka topic activity.record.events, key = recordId. The first cut only creates SELF_REPORTED status and level (D-V41-31). This is a viewing record fact; it carries no connection or usage time and no challenge progress.",
+  "x-topic": "activity.record.events",
+  "x-producer": "activity-service",
+  "x-consumers": ["challenge-service"],
+  "type": "object",
+  "required": ["recordId", "activityType", "userId", "target", "viewedOn", "visibility", "platform", "verification", "recordedAt"],
+  "additionalProperties": false,
+  "properties": {
+    "recordId": { "$ref": "#/$defs/uuidV7" },
+    "activityType": { "const": "CONTENT_VIEWING" },
+    "userId": { "$ref": "#/$defs/uuidV7" },
+    "target": {
+      "description": "platform-common ResourceRef 1.0.0 of the viewed content. content-service owns the content.",
+      "type": "object",
+      "required": ["namespace", "type", "id"],
+      "additionalProperties": false,
+      "properties": {
+        "namespace": { "const": "platform" },
+        "type": { "const": "content" },
+        "id": { "$ref": "#/$defs/uuidV7" }
+      }
+    },
+    "viewedOn": { "type": "string", "format": "date", "description": "Civil date the user viewed the content. (userId, target.id, viewedOn) is the idempotency key." },
+    "visibility": { "enum": ["PRIVATE", "FOLLOWERS", "PUBLIC"] },
+    "platform": { "enum": ["WEB", "PROJECT_B"], "description": "Ingestion client. Provenance only." },
+    "verification": {
+      "type": "object",
+      "required": ["status", "level"],
+      "additionalProperties": false,
+      "properties": {
+        "status": { "enum": ["SELF_REPORTED", "PENDING", "VERIFIED", "NOT_VERIFIED", "REVIEW_REQUIRED", "INVALIDATED"] },
+        "level": { "enum": ["SELF_REPORTED", "EVIDENCE_ATTACHED", "PEER_CONFIRMED", "EXTERNAL_VERIFIED"] }
+      }
+    },
+    "recordedAt": { "type": "string", "format": "date-time", "pattern": "Z$" }
+  },
+  "$defs": {
+    "uuidV7": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    }
+  }
+}

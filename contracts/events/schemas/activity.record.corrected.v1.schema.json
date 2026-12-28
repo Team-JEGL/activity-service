@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:team-jegl:contracts:activity-service:event:activity.record.corrected.v1",
+  "title": "activity.record.corrected.v1 data",
+  "description": "The owner corrected a content viewing record. Correction history is preserved; recordVersion orders corrections of the same record. First cut: only the viewing date can be corrected (open item). Consumer recalculation/cancel policy is defined by later contracts.",
+  "x-topic": "activity.record.events",
+  "x-producer": "activity-service",
+  "x-consumers": [],
+  "type": "object",
+  "required": ["recordId", "activityType", "userId", "target", "recordVersion", "correctionId", "previousViewedOn", "viewedOn", "correctedAt"],
+  "additionalProperties": false,
+  "properties": {
+    "recordId": { "$ref": "#/$defs/uuidV7" },
+    "activityType": { "const": "CONTENT_VIEWING" },
+    "userId": { "$ref": "#/$defs/uuidV7" },
+    "target": {
+      "type": "object",
+      "required": ["namespace", "type", "id"],
+      "additionalProperties": false,
+      "properties": {
+        "namespace": { "const": "platform" },
+        "type": { "const": "content" },
+        "id": { "$ref": "#/$defs/uuidV7" }
+      }
+    },
+    "recordVersion": { "type": "integer", "minimum": 2 },
+    "correctionId": { "$ref": "#/$defs/uuidV7" },
+    "previousViewedOn": { "type": "string", "format": "date" },
+    "viewedOn": { "type": "string", "format": "date" },
+    "correctedAt": { "type": "string", "format": "date-time", "pattern": "Z$" }
+  },
+  "$defs": {
+    "uuidV7": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    }
+  }
+}
